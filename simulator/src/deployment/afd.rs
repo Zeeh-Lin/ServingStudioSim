@@ -257,6 +257,9 @@ impl Deployment for AfdDeployment {
                     Some(cfg.io.log_dir.clone()),
                 ))
             }
+            (AttnArchSel::DeepseekV4AfdAttn { .. }, _) => {
+                anyhow::bail!("deepseek_v4_afd_attn is available through offline timing-predict")
+            }
         }
     }
 }

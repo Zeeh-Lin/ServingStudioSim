@@ -584,7 +584,9 @@ pools:
         };
         assert_eq!(a.pools.attn.groups[0].replicas, 8);
         assert_eq!(a.pools.ffn.groups[0].replicas, 1);
-        let AttnArchSel::Qwen3AttnTp { attn_tp_size, .. } = &a.pools.attn.groups[0].arch;
+        let AttnArchSel::Qwen3AttnTp { attn_tp_size, .. } = &a.pools.attn.groups[0].arch else {
+            panic!("expected Qwen3 AFD attention");
+        };
         assert_eq!(*attn_tp_size, 4);
         match &a.pools.ffn.groups[0].arch {
             FfnArchSel::Qwen3FfnMoe {

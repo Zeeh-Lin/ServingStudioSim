@@ -235,6 +235,7 @@ pub struct Evaluator<'a> {
     /// input is pushed here in slot/visit order. `None` on the no-logger path, so
     /// [`Self::push`] never invokes its closure → no clone.
     inputs: Option<&'a mut Vec<SlotInput>>,
+    active: Option<&'a mut Vec<bool>>,
 }
 
 impl<'a> Evaluator<'a> {
@@ -243,6 +244,7 @@ impl<'a> Evaluator<'a> {
             buf,
             cursor: 0,
             inputs: None,
+            active: None,
         }
     }
 
@@ -255,7 +257,41 @@ impl<'a> Evaluator<'a> {
             buf,
             cursor: 0,
             inputs: Some(inputs),
+            active: None,
         }
+    }
+
+    /// Record the same slot walk without looking up any kernel timing.
+    pub fn structure(
+        buf: &'a mut [LeafMetrics],
+        inputs: &'a mut Vec<SlotInput>,
+        active: &'a mut Vec<bool>,
+    ) -> Self {
+        active.clear();
+        let mut evaluator = Self::with_inputs(buf, inputs);
+        evaluator.active = Some(active);
+        evaluator
+    }
+
+    pub fn record_op(
+        &mut self,
+        cost: impl FnOnce() -> LeafMetrics,
+        input: impl FnOnce() -> SlotInput,
+    ) {
+        let metrics = if let Some(active) = &mut self.active {
+            active.push(true);
+            LeafMetrics::ZERO
+        } else {
+            cost()
+        };
+        self.push(metrics, input);
+    }
+
+    pub fn skip_op(&mut self, input: impl FnOnce() -> SlotInput) {
+        if let Some(active) = &mut self.active {
+            active.push(false);
+        }
+        self.push(LeafMetrics::ZERO, input);
     }
 
     /// Write the next leaf's metrics into its slot and advance. Slot index =

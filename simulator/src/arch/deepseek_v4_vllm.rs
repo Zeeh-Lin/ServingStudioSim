@@ -356,25 +356,35 @@ pub fn build_configs(
         .iter()
         .map(|recipe| layer_config(model, parallel, recipe, local_ppm.clone()))
         .collect();
+    let (terminal_mhc_head, lm_head) = step_head_configs(model, &parallel.gpu_name);
     Ok(DeepseekV4VllmConfigs {
         ep_size: parallel.ep_size,
         layers,
-        lm_head: SingleGemmKernelConfig {
-            backends: vec!["torch_linear"],
-            gpu_name: parallel.gpu_name.clone(),
-            n: model.vocab_size.clone(),
-            k: model.hidden_size.clone(),
-            dtype: DType::Bf16,
-        },
-        terminal_mhc_head: MhcRmsNormKernelConfig {
-            backends: MHC_BACKENDS.to_vec(),
-            gpu_name: parallel.gpu_name.clone(),
-            hidden_size: model.hidden_size.clone(),
-            hc_mult: model.hc_mult,
-            hidden_dtype: DType::Bf16,
-        },
+        lm_head,
+        terminal_mhc_head,
         kv_cache_layout: kv_cache_layout(model),
     })
+}
+
+pub(super) fn step_head_configs(
+    model: &DeepseekV4ModelCfg,
+    gpu: &str,
+) -> (MhcRmsNormKernelConfig, SingleGemmKernelConfig) {
+    let lm_head = SingleGemmKernelConfig {
+        backends: vec!["torch_linear"],
+        gpu_name: gpu.to_owned(),
+        n: model.vocab_size.clone(),
+        k: model.hidden_size.clone(),
+        dtype: DType::Bf16,
+    };
+    let terminal_mhc_head = MhcRmsNormKernelConfig {
+        backends: MHC_BACKENDS.to_vec(),
+        gpu_name: gpu.to_owned(),
+        hidden_size: model.hidden_size.clone(),
+        hc_mult: model.hc_mult,
+        hidden_dtype: DType::Bf16,
+    };
+    (terminal_mhc_head, lm_head)
 }
 
 /// One DP rank's cache (every DP rank keeps a whole copy), in vLLM's packed
@@ -390,7 +400,7 @@ pub fn build_configs(
 /// layers theirs for the last 128 tokens in 8-token blocks. Each windowed kind
 /// fills `ceil(pages / block)` groups, so it pays that many blocks per its own
 /// block of tokens. vLLM reserves one null block.
-fn kv_cache_layout(model: &DeepseekV4ModelCfg) -> KvCacheLayout {
+pub(super) fn kv_cache_layout(model: &DeepseekV4ModelCfg) -> KvCacheLayout {
     const BLOCK_TOKENS: u64 = 256;
     const PAGE_ALIGN: u64 = 576;
     const SWA_BLOCK_TOKENS: u64 = 64;
@@ -469,6 +479,57 @@ fn critical_contiguous_shard(ppm: &[u32], partitions: usize) -> Vec<u32> {
         .to_vec()
 }
 
+pub(super) fn attention_config(
+    model: &DeepseekV4ModelCfg,
+    gpu: &str,
+    serialize_streams: bool,
+    max_num_batched_tokens: u32,
+    entry: DeepseekV4AttentionEntry,
+    ratio: u32,
+    planner: &str,
+) -> DeepseekV4AttentionLocalWorkletConfig {
+    DeepseekV4AttentionLocalWorkletConfig {
+        entry,
+        compress_ratio: ratio,
+        planner_mode: planner.into(),
+        serialize_streams,
+        max_model_len: model.max_model_len,
+        max_num_batched_tokens,
+        hidden_size: model.hidden_size.clone(),
+        hc_mult: model.hc_mult,
+        num_attention_heads: model.num_attention_heads.clone(),
+        num_kv_heads: model.num_kv_heads.clone(),
+        head_dim: model.head_dim.clone(),
+        rope_dim: model.rope_dim.clone(),
+        q_lora_rank: model.q_lora_rank.clone(),
+        o_lora_rank: model.o_lora_rank.clone(),
+        o_groups: model.o_groups.clone(),
+        index_num_heads: model.index_num_heads.clone(),
+        index_head_dim: model.index_head_dim.clone(),
+        selected_k: model.selected_k,
+        activation_dtype: DType::Bf16,
+        projection_dtype: DType::Fp8E4m3,
+        cache_dtype: DType::Fp8E4m3,
+        gpu_name: gpu.to_owned(),
+        mhc_backends: MHC_BACKENDS.to_vec(),
+        quant_backends: QUANT_BACKENDS.to_vec(),
+        gemm_backends: GEMM_BACKENDS.to_vec(),
+        fp32_gemm_backends: FP32_GEMM_BACKENDS.to_vec(),
+        fused_q_kv_rmsnorm_backends: vec!["vllm_triton"],
+        qnorm_rope_kv_insert_backends: vec!["vllm_cuda"],
+        compressor_store_backends: vec!["vllm_cutedsl"],
+        indexer_compressor_store_backends: vec!["vllm_triton"],
+        sparse_prefill_backends: vec!["vllm_flashmla_bf16"],
+        sparse_decode_backends: vec!["vllm_flashmla_fp8_cudagraph"],
+        inverse_rope_quant_backends: vec!["vllm_triton"],
+        indexer_q_rope_quant_backends: vec!["vllm_cutedsl_fp8"],
+        indexer_prefill_logits_backends: vec!["vllm_deepgemm_fp8"],
+        indexer_prefill_topk_backends: vec!["vllm_cuda"],
+        indexer_decode_logits_backends: vec!["deepgemm_fp8"],
+        indexer_decode_topk_backends: vec!["vllm_fork_cuda"],
+    }
+}
+
 fn layer_config(
     model: &DeepseekV4ModelCfg,
     parallel: &DeepseekV4VllmParallel,
@@ -477,46 +538,15 @@ fn layer_config(
 ) -> DeepseekV4LayerConfig {
     let gpu = parallel.gpu_name.clone();
     DeepseekV4LayerConfig {
-        attention: DeepseekV4AttentionLocalWorkletConfig {
-            entry: recipe.entry,
-            compress_ratio: recipe.ratio,
-            planner_mode: recipe.planner.into(),
-            serialize_streams: parallel.serialize_streams,
-            max_model_len: model.max_model_len,
-            max_num_batched_tokens: parallel.max_num_batched_tokens,
-            hidden_size: model.hidden_size.clone(),
-            hc_mult: model.hc_mult,
-            num_attention_heads: model.num_attention_heads.clone(),
-            num_kv_heads: model.num_kv_heads.clone(),
-            head_dim: model.head_dim.clone(),
-            rope_dim: model.rope_dim.clone(),
-            q_lora_rank: model.q_lora_rank.clone(),
-            o_lora_rank: model.o_lora_rank.clone(),
-            o_groups: model.o_groups.clone(),
-            index_num_heads: model.index_num_heads.clone(),
-            index_head_dim: model.index_head_dim.clone(),
-            selected_k: model.selected_k,
-            activation_dtype: DType::Bf16,
-            projection_dtype: DType::Fp8E4m3,
-            cache_dtype: DType::Fp8E4m3,
-            gpu_name: gpu.clone(),
-            mhc_backends: MHC_BACKENDS.to_vec(),
-            quant_backends: QUANT_BACKENDS.to_vec(),
-            gemm_backends: GEMM_BACKENDS.to_vec(),
-            fp32_gemm_backends: FP32_GEMM_BACKENDS.to_vec(),
-            fused_q_kv_rmsnorm_backends: vec!["vllm_triton"],
-            qnorm_rope_kv_insert_backends: vec!["vllm_cuda"],
-            compressor_store_backends: vec!["vllm_cutedsl"],
-            indexer_compressor_store_backends: vec!["vllm_triton"],
-            sparse_prefill_backends: vec!["vllm_flashmla_bf16"],
-            sparse_decode_backends: vec!["vllm_flashmla_fp8_cudagraph"],
-            inverse_rope_quant_backends: vec!["vllm_triton"],
-            indexer_q_rope_quant_backends: vec!["vllm_cutedsl_fp8"],
-            indexer_prefill_logits_backends: vec!["vllm_deepgemm_fp8"],
-            indexer_prefill_topk_backends: vec!["vllm_cuda"],
-            indexer_decode_logits_backends: vec!["deepgemm_fp8"],
-            indexer_decode_topk_backends: vec!["vllm_fork_cuda"],
-        },
+        attention: attention_config(
+            model,
+            &gpu,
+            parallel.serialize_streams,
+            parallel.max_num_batched_tokens,
+            recipe.entry,
+            recipe.ratio,
+            recipe.planner,
+        ),
         router: DeepseekV4MoeRouterLocalWorkletConfig {
             hidden_size: model.hidden_size.clone(),
             num_experts: model.num_experts.clone(),

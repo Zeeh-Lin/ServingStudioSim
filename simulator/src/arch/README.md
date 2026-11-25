@@ -133,12 +133,30 @@ variant's parameters.
 | Contract | Wired selectors |
 |---|---|
 | `IterArchSel` | `qwen36_local`, `llama3_dense`, `llama3_dense_tp`, `llama3_dp_attn_tp_ffn`, `qwen3_moe_dp_attn_ep_ffn`, `qwen3_moe_fp8_dp_attn_ep_ffn`, `qwen3_vllm_moe_dp_attn_ep_ffn`, `deepseek_v4_vllm`, `deepseek_v4_vllm_serial_streams`, `deepseek_v41_vllm`, `deepseek_v41_vllm_serial_streams`, `glm52_vllm_dsa_moe`, `glm52_vllm_nvfp4_dsa_moe`, `glm52_vllm_nvfp4_dsa_moe_speculative`, `glm52_vllm_nvfp4_pp_dsa_moe`, `glm52_vllm_nvfp4_dp_attn_dsa_moe`, `glm53_vllm_nvfp4_dsa_moe_dflash2`, `glm52_sglang_nvfp4_tp_dsa_moe`, `glm53_flash_vllm_{fp8,nvfp4}_kda_dsa_moe`, `glm53_flash_vllm_{fp8,nvfp4}_pp_kda_dsa_moe`, `glm53_flash_vllm_{fp8,nvfp4}_dp_attn_ep_moe`, `glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2`, `glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2`, `inkling_vllm_nvfp4_rel_attn_moe`, `mimo_v2_vllm_fp8_swa_moe`, `qwen35_vllm_nvfp4_gdn_dense`, `qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative` |
-| `AttnArchSel` | `qwen3_attn_tp` |
+| `AttnArchSel` | `qwen3_attn_tp`, `deepseek_v4_afd_attn` (offline) |
 | `FfnArchSel` | `qwen3_ffn_moe`, `qwen3_fp8_ffn_moe` |
 
 `ModelSpec` is flattened into every tag and carries `model_config`, layer
 controls, and `fp8`. `ParamStruct`/`ProviderSchema` generate the launcher
 schema; no second hand-maintained config union belongs here.
+
+### Flash-0731 AFD prediction
+
+Use `arch.attn.type: deepseek_v4_afd_attn` with the Flash-0731 model config,
+`fp8: true` and `gpu: NVIDIA H200`. Each decode case has one group with
+`decode_kv_lens` and an optional zero-based `layer` (default 0). The final
+layer adds a separate `epilogue` cost-log row. The manifest uses a section
+per layer template and a shared epilogue section. These are local costs on
+either side of the remote FFN handoff.
+
+For an offline structure comparison, pass `--structure` directly to
+`simulator timing-predict`. Cases then use `layer`, `decode_kv_lens`, optional
+`padding_rows`, and optional `conditions` with `stream_capturing`,
+`full_runtime_mode` and `c128_boundary`. The latter accepts `null` when the
+CPU metadata cannot decide. The JSON records the manifest and the typed
+inputs and activity in tree traversal order. `--original-worklet` uses the
+unified V4 worklet for the comparison. Structure inspection skips timing
+queries.
 
 ## Production pairings
 

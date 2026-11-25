@@ -621,6 +621,16 @@ pub trait AttnLayerwiseModel: Send + Sync + 'static {
     /// it never recomputes the size. Only the *outgoing* direction lives here.
     fn attn_to_ffn_bytes_per_token(&self) -> u64;
 
+    /// The manifest section used by this layer. Homogeneous models share one.
+    fn attn_section(&self, _layer_idx: usize) -> &'static str {
+        "attn"
+    }
+
+    /// Model-specific validation for the offline predictor.
+    fn check_attn_input(&self, _batch: &AttnArchInput) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Per-layer attention cost over the compiled CostTree: stream each leaf's
     /// [`LeafMetrics`] into `slots` (cleared + resized to this group's slot count),
     /// then aggregate. `.m.time_ms` is the attention compute time for `layer_idx`.
@@ -649,9 +659,18 @@ pub trait AttnLayerwiseModel: Send + Sync + 'static {
         self.attn_cost(layer_idx, batch, slots, scratch)
     }
 
-    /// The `cost_log` manifest: the attn side has one cost group, so a single
-    /// `attn` section naming this shard's attention CostTree slots. Empty (default)
-    /// means no compiled CostTree; the concrete model overrides it.
+    /// The optional per-step epilogue exposed by the "epilogue" manifest section.
+    fn attn_epilogue_cost(
+        &self,
+        _batch: &AttnArchInput,
+        _slots: &mut Vec<LeafMetrics>,
+        _scratch: &mut Vec<LeafMetrics>,
+        _inputs: Option<&mut Vec<SlotInput>>,
+    ) -> LeafMetrics {
+        LeafMetrics::ZERO
+    }
+
+    /// Manifest sections for per-layer attention and any per-step epilogue.
     fn cost_log_manifest(&self) -> CostManifestDoc {
         CostManifestDoc::empty()
     }

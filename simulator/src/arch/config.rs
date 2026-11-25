@@ -2646,22 +2646,25 @@ pub enum AttnArchSel {
         #[param(default = 4, cache_key)]
         attn_tp_size: u16,
     },
+    /// DeepSeek-V4-Flash-0731, non-speculative decode on one A rank.
+    DeepseekV4AfdAttn {
+        #[serde(flatten)]
+        model: ModelSpec,
+    },
 }
 
 impl AttnArchSel {
     /// The model identity/dims this arch operates on (every variant carries it).
     pub fn model(&self) -> &ModelSpec {
         match self {
-            Self::Qwen3AttnTp { model, .. } => model,
+            Self::Qwen3AttnTp { model, .. } | Self::DeepseekV4AfdAttn { model } => model,
         }
     }
 
     /// The longest request this attention side serves; see
     /// [`IterArchSel::max_model_len`]. The FFN side holds no context.
     pub fn max_model_len(&self) -> anyhow::Result<u32> {
-        match self {
-            Self::Qwen3AttnTp { model, .. } => model.max_position_embeddings(),
-        }
+        self.model().max_position_embeddings()
     }
 }
 

@@ -53,6 +53,7 @@ use crate::arch::contract::{
     IterwiseUnifiedModel, SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput,
     SpeculativeUnifiedModel, UnifiedArchInput,
 };
+use crate::arch::deepseek_v4_afd::{self, StructureCase};
 use crate::arch::{AttnArchSel, FfnArchSel, IterArchSel};
 use crate::common::{Time, TooLong, WorkerId};
 use crate::deployment::BackendOverrides;
@@ -176,6 +177,7 @@ struct PredictConfig {
 #[serde(deny_unknown_fields)]
 struct PredictCase {
     groups: Vec<PredictGroup>,
+    layer: Option<usize>,
 }
 
 /// One attention-DP shard's batch shape. Prefill is the exact per-request
@@ -390,6 +392,8 @@ pub enum PredictMode {
     /// the `profile.db` specs a real run would have to measure. Evaluates nothing
     /// and writes nothing, so it needs no GPU.
     DryRun,
+    /// CPU-only activity and manifest for the Flash-0731 A-side.
+    Structure { original_worklet: bool },
 }
 
 /// Entry point for `simulator timing-predict <config>` — the generalized tool.
@@ -417,6 +421,29 @@ pub fn run_timing_predict(
     report_json: Option<&Path>,
 ) -> Result<()> {
     let cfg: PredictConfig = parse_config_file(config_path)?;
+    if let PredictMode::Structure { original_worklet } = mode {
+        let PredictArchSel::Attn(AttnArchSel::DeepseekV4AfdAttn { model }) = &cfg.arch else {
+            anyhow::bail!("structure cases require the deepseek_v4_afd_attn selector");
+        };
+        let bridge = PerfApiBridge::structure_only();
+        let model =
+            deepseek_v4_afd::build(model, &cfg.gpu, AFD_MODEL_NAME, &bridge, original_worklet)?;
+        let cases: Vec<StructureCase> = load_cases(&cfg.cases_file, config_path)?;
+        let records = cases
+            .into_iter()
+            .enumerate()
+            .map(|(index, case)| model.inspect(case).with_context(|| format!("case {index}")))
+            .collect::<Result<Vec<_>>>()?;
+        let document = serde_json::json!({
+            "cost_manifest": model.cost_log_manifest(),
+            "records": records,
+            "layers": (0..model.num_layers() as usize).map(|index| model.attn_section(index)).collect::<Vec<_>>(),
+            "a_to_f_bytes_per_row": model.attn_to_ffn_bytes_per_token(),
+            "f_to_a_bytes_per_row": model.attn_to_ffn_bytes_per_token() - 4,
+        });
+        println!("{}", serde_json::to_string(&document)?);
+        return Ok(());
+    }
     if mode == PredictMode::DryRun {
         let bridge = PerfApiBridge::new().context("starting the PyO3 perf_api bridge")?;
         bridge.enable_dry_run();
@@ -583,6 +610,10 @@ fn iter_inputs(
         .map(|(idx, case)| {
             // Mirror `UnifiedIterExecution`: exact ragged EP source sizes are a
             // model-declared input capability, derived from the same DP groups.
+            ensure!(
+                case.layer.is_none(),
+                "case {idx}: layer is only supported for AFD attention"
+            );
             let groups = case
                 .into_groups(expected_groups, max_model_len)
                 .with_context(|| format!("case {idx}"))?;
@@ -692,26 +723,41 @@ fn attn_inputs(
     model: &dyn AttnLayerwiseModel,
     max_model_len: u32,
     cases: Vec<PredictCase>,
-) -> Result<Vec<AttnArchInput>> {
+) -> Result<Vec<(i16, AttnArchInput)>> {
     let expected_groups = model.num_attn_dp_groups() as usize;
     cases
         .into_iter()
         .enumerate()
         .map(|(idx, case)| {
+            let layer = case.layer.unwrap_or(0);
+            ensure!(
+                layer < model.num_layers() as usize && i16::try_from(layer).is_ok(),
+                "case {idx}: layer {layer} is outside the attention model"
+            );
             let groups = case
                 .into_groups(expected_groups, max_model_len)
                 .with_context(|| format!("case {idx}"))?;
-            Ok(AttnArchInput { groups })
+            let input = AttnArchInput { groups };
+            model
+                .check_attn_input(&input)
+                .map_err(anyhow::Error::msg)
+                .with_context(|| format!("case {idx}"))?;
+            Ok((layer as i16, input))
         })
         .collect()
 }
 
-/// Run the AFD attn-side cases: one `attn_cost` per case (`section = "attn"`,
-/// `layer = 0` — every layer sees the same batch within an iteration, so the
-/// per-layer cost is homogeneous). One model instance = one DP shard, so each
-/// case carries exactly one group.
-fn run_attn_cases(model: &dyn AttnLayerwiseModel, inputs: Vec<AttnArchInput>, log_dir: &Path) {
+/// Run one selected AFD layer per case and log it against its manifest section.
+fn run_attn_cases(
+    model: &dyn AttnLayerwiseModel,
+    inputs: Vec<(i16, AttnArchInput)>,
+    log_dir: &Path,
+) {
     let manifest = model.cost_log_manifest();
+    let has_epilogue = manifest
+        .sections
+        .iter()
+        .any(|section| section.section == "epilogue");
     let mut cost = CostBuffers::new(
         Some(log_dir.to_path_buf()),
         CostLogPolicy::Full,
@@ -721,21 +767,35 @@ fn run_attn_cases(model: &dyn AttnLayerwiseModel, inputs: Vec<AttnArchInput>, lo
         1.0, // predict = pure building-block cost; no inter-kernel overhead
     );
     let mut now = Time::from_ms(0.0);
-    for (idx, input) in inputs.iter().enumerate() {
+    for (idx, (layer, input)) in inputs.iter().enumerate() {
         let seg = cost.run_section(
-            "attn",
-            0,
+            model.attn_section(*layer as usize),
+            *layer,
             idx as u64,
             0,
             &input.groups,
             None,
             now,
             |slots, scratch, inputs| match inputs {
-                Some(i) => model.attn_cost_with_inputs(0, input, slots, scratch, i),
-                None => model.attn_cost(0, input, slots, scratch),
+                Some(i) => model.attn_cost_with_inputs(*layer as usize, input, slots, scratch, i),
+                None => model.attn_cost(*layer as usize, input, slots, scratch),
             },
         );
         now += seg;
+        if has_epilogue && *layer as u32 + 1 == model.num_layers() {
+            // This row is local work after the final FFN return. The offline
+            // timestamp excludes the external handoff and FFN time.
+            now += cost.run_section(
+                "epilogue",
+                -1,
+                idx as u64,
+                0,
+                &input.groups,
+                None,
+                now,
+                |slots, scratch, inputs| model.attn_epilogue_cost(input, slots, scratch, inputs),
+            );
+        }
     }
     drop(cost);
 }

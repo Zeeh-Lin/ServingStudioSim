@@ -28,8 +28,7 @@ use crate::timing::kernels::{
     QnormRopeKvInsertKernelInput, SingleGemmKernel, SingleGemmKernelConfig, SingleGemmKernelInput,
 };
 use crate::timing::{
-    BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, LeafMetrics, PerfApiBridge, Probe,
-    SlotInput,
+    BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge, Probe, SlotInput,
 };
 
 const HIDDEN_SIZE: u32 = 4096;
@@ -134,6 +133,27 @@ pub struct DeepseekV4AttentionLocalWorkletInput {
     pub prefill_query_context_pairs: Vec<(u32, u32)>,
     /// Resident KV length before each one-token decode row.
     pub decode_kv_lens: Vec<u32>,
+}
+
+/// Source-side conditions for one real, non-speculative decode batch.
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AfdDecodeConditions {
+    #[serde(default)]
+    pub stream_capturing: bool,
+    #[serde(default)]
+    pub full_runtime_mode: bool,
+    /// The CPU metadata can explicitly rule out a boundary, or be unavailable.
+    pub c128_boundary: Option<bool>,
+}
+
+#[derive(Debug, Default, serde::Serialize)]
+pub struct AfdAttentionActivity {
+    pub csa_fill_rows: u32,
+    pub c128_save_state: bool,
+    pub c128_compress_launch: Option<bool>,
+    pub compressed_write_rows: u32,
+    pub csa_index_cache_write_rows: u32,
 }
 
 pub struct DeepseekV4AttentionLocalWorklet {
@@ -563,6 +583,14 @@ impl DeepseekV4AttentionLocalWorklet {
     }
 
     pub fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
+        self.compile_with_order(builder, false)
+    }
+
+    pub fn compile_afd(&self, builder: &mut CostTreeBuilder) -> CostNode {
+        self.compile_with_order(builder, true)
+    }
+
+    fn compile_with_order(&self, builder: &mut CostTreeBuilder, afd: bool) -> CostNode {
         let entry = match (&self.entry_pre, &self.entry_fused) {
             (Some(pre), None) => pre.compile(builder),
             (None, Some(fused)) => fused.compile(builder),
@@ -587,6 +615,9 @@ impl DeepseekV4AttentionLocalWorklet {
         let stage_a =
             compose_parallel(projection_branches, self.resolved.raw_cfg.serialize_streams);
 
+        // Keep the unified manifest byte-compatible. The AFD manifest allocates
+        // this slot in eval order, before the second fan-out.
+        let afd_norm = afd.then(|| self.fused_q_kv_rmsnorm.compile(builder));
         let main_q_path = CostNode::Sum(vec![
             self.q_b_input_quant.compile(builder),
             self.q_b.compile(builder),
@@ -613,21 +644,32 @@ impl DeepseekV4AttentionLocalWorklet {
                 ],
                 self.resolved.raw_cfg.serialize_streams,
             );
-            post_norm_branches.push(CostNode::Sum(vec![
-                indexer_fanout,
-                self.indexer_prefill_logits
-                    .as_ref()
-                    .unwrap()
-                    .compile(builder),
-                self.indexer_prefill_topk.as_ref().unwrap().compile(builder),
-                self.indexer_decode_logits
-                    .as_ref()
-                    .unwrap()
-                    .compile(builder),
-                self.indexer_decode_topk.as_ref().unwrap().compile(builder),
-            ]));
+            post_norm_branches.push(if afd {
+                indexer_fanout
+            } else {
+                let mut indexer = vec![indexer_fanout];
+                indexer.extend(self.compile_index_scores(builder));
+                CostNode::Sum(indexer)
+            });
         }
         let stage_b = compose_parallel(post_norm_branches, self.resolved.raw_cfg.serialize_streams);
+        let mut children = vec![
+            entry,
+            stage_a,
+            afd_norm.unwrap_or_else(|| self.fused_q_kv_rmsnorm.compile(builder)),
+            stage_b,
+        ];
+        if afd && self.indexer_weights_proj.is_some() {
+            children.extend(self.compile_index_scores(builder));
+        }
+        children.extend([
+            self.sparse_prefill.compile(builder),
+            self.sparse_decode.compile(builder),
+            self.inverse_rope_quant.compile(builder),
+            self.wo_a.compile(builder),
+            self.wo_b_input_quant.compile(builder),
+            self.wo_b.compile(builder),
+        ]);
         CostNode::Labeled {
             label: format!(
                 "{} (DeepseekV4AttentionLocalWorklet) [DP-local; C{}; streams={}]",
@@ -639,19 +681,23 @@ impl DeepseekV4AttentionLocalWorklet {
                     "overlapped"
                 }
             ),
-            child: Box::new(CostNode::Sum(vec![
-                entry,
-                stage_a,
-                self.fused_q_kv_rmsnorm.compile(builder),
-                stage_b,
-                self.sparse_prefill.compile(builder),
-                self.sparse_decode.compile(builder),
-                self.inverse_rope_quant.compile(builder),
-                self.wo_a.compile(builder),
-                self.wo_b_input_quant.compile(builder),
-                self.wo_b.compile(builder),
-            ])),
+            child: Box::new(CostNode::Sum(children)),
         }
+    }
+
+    fn compile_index_scores(&self, builder: &mut CostTreeBuilder) -> [CostNode; 4] {
+        [
+            self.indexer_prefill_logits
+                .as_ref()
+                .unwrap()
+                .compile(builder),
+            self.indexer_prefill_topk.as_ref().unwrap().compile(builder),
+            self.indexer_decode_logits
+                .as_ref()
+                .unwrap()
+                .compile(builder),
+            self.indexer_decode_topk.as_ref().unwrap().compile(builder),
+        ]
     }
 
     /// The reason [`Self::eval`] would reject `input`, if any.
@@ -660,11 +706,50 @@ impl DeepseekV4AttentionLocalWorklet {
     }
 
     pub fn eval(&self, input: &DeepseekV4AttentionLocalWorkletInput, evaluator: &mut Evaluator) {
+        self.eval_with_conditions(input, None, evaluator);
+    }
+
+    pub fn eval_afd(
+        &self,
+        input: &DeepseekV4AttentionLocalWorkletInput,
+        conditions: AfdDecodeConditions,
+        evaluator: &mut Evaluator,
+    ) -> AfdAttentionActivity {
+        self.eval_with_conditions(input, Some(conditions), evaluator)
+    }
+
+    fn eval_with_conditions(
+        &self,
+        input: &DeepseekV4AttentionLocalWorkletInput,
+        conditions: Option<AfdDecodeConditions>,
+        evaluator: &mut Evaluator,
+    ) -> AfdAttentionActivity {
         let work = normalize_input(input, &self.resolved.raw_cfg).unwrap_or_else(|reason| {
             panic!("invalid DeepseekV4AttentionLocalWorkletInput: {reason}")
         });
         let no_rows = input.num_tokens == 0;
         let no_insert_rows = input.num_insert_tokens == 0;
+        let config = &self.resolved.raw_cfg;
+        let ratio = config.compress_ratio;
+        let fill_indices = conditions.is_some_and(|conditions| {
+            ratio == 4
+                && !no_insert_rows
+                && !conditions.stream_capturing
+                && work.indexer_decode_logits.context_len <= config.selected_k
+        });
+        let compress_launch = conditions.filter(|_| ratio == 128).map(|conditions| {
+            !no_insert_rows
+                && (conditions.full_runtime_mode || conditions.c128_boundary != Some(false))
+        });
+        let write_rows = if conditions.is_some() && ratio > 1 && compress_launch != Some(false) {
+            work.compressor
+                .row_positions
+                .iter()
+                .filter(|&&position| (position + 1).is_multiple_of(ratio))
+                .count() as u32
+        } else {
+            0
+        };
         match (&self.entry_pre, &self.entry_fused) {
             (Some(pre), None) => eval_or_zero(pre, work.mhc.clone(), no_rows, evaluator),
             (None, Some(fused)) => eval_or_zero(fused, work.mhc.clone(), no_rows, evaluator),
@@ -720,19 +805,19 @@ impl DeepseekV4AttentionLocalWorklet {
             eval_or_zero(
                 self.indexer_q_input_quant.as_ref().unwrap(),
                 work.quant.clone(),
-                no_rows,
+                no_rows || fill_indices,
                 evaluator,
             );
             eval_or_zero(
                 self.indexer_q.as_ref().unwrap(),
                 work.gemm.clone(),
-                no_rows,
+                no_rows || fill_indices,
                 evaluator,
             );
             eval_or_zero(
                 self.indexer_q_rope_quant.as_ref().unwrap(),
                 work.indexer_q.clone(),
-                no_rows,
+                no_rows || fill_indices,
                 evaluator,
             );
             eval_or_zero(
@@ -754,7 +839,7 @@ impl DeepseekV4AttentionLocalWorklet {
                 no_prefill,
                 evaluator,
             );
-            let no_decode = input.decode_kv_lens.is_empty();
+            let no_decode = input.decode_kv_lens.is_empty() || fill_indices;
             eval_or_zero(
                 self.indexer_decode_logits.as_ref().unwrap(),
                 work.indexer_decode_logits.clone(),
@@ -789,6 +874,17 @@ impl DeepseekV4AttentionLocalWorklet {
         eval_or_zero(&self.wo_a, work.wo_a, no_rows, evaluator);
         eval_or_zero(&self.wo_b_input_quant, work.quant, no_rows, evaluator);
         eval_or_zero(&self.wo_b, work.gemm, no_rows, evaluator);
+        AfdAttentionActivity {
+            csa_fill_rows: if fill_indices {
+                input.num_insert_tokens
+            } else {
+                0
+            },
+            c128_save_state: ratio == 128 && !no_insert_rows,
+            c128_compress_launch: compress_launch,
+            compressed_write_rows: write_rows,
+            csa_index_cache_write_rows: if ratio == 4 { write_rows } else { 0 },
+        }
     }
 }
 
@@ -977,7 +1073,7 @@ where
     K::Input: Clone + Into<SlotInput>,
 {
     if zero {
-        evaluator.push(LeafMetrics::ZERO, || input.into());
+        evaluator.skip_op(|| input.into());
     } else {
         op.eval(&input, evaluator);
     }

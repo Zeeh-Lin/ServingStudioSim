@@ -140,6 +140,12 @@ struct PredictArgs {
     /// Validate and report missing `profile.db` specs; cost and write nothing.
     #[arg(long)]
     dry_run: bool,
+    /// Export the Flash-0731 AFD manifest and slot activity without profiling.
+    #[arg(long, conflicts_with = "dry_run")]
+    structure: bool,
+    /// Use the original V4 attention worklet for the structure comparison.
+    #[arg(long, requires = "structure")]
+    original_worklet: bool,
     /// See [`DryRunArgs::report_json`], without `pools`.
     #[arg(long, value_name = "FILE", requires = "dry_run")]
     report_json: Option<PathBuf>,
@@ -324,6 +330,10 @@ fn dispatch(cmd: Cmd) -> Result<()> {
             &args.config,
             if args.dry_run {
                 PredictMode::DryRun
+            } else if args.structure {
+                PredictMode::Structure {
+                    original_worklet: args.original_worklet,
+                }
             } else {
                 PredictMode::Run
             },
