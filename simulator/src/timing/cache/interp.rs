@@ -103,9 +103,17 @@ impl CoverageFlags {
     pub const EXTRAPOLATED: Self = Self(1 << 0);
     pub const JIT: Self = Self(1 << 1);
     pub const NO_COVERAGE: Self = Self(1 << 2);
+    pub const INTERPOLATED: Self = Self(1 << 3);
+    pub const ANALYTIC: Self = Self(1 << 4);
     /// Each flag's name by bit: bit `i` is `NAMES[i]`. The cost log's
     /// `slot_coverage` column carries them, so a reader names the bits from it.
-    pub const NAMES: [&'static str; 3] = ["extrapolated", "jit", "no_coverage"];
+    pub const NAMES: [&'static str; 5] = [
+        "extrapolated",
+        "jit",
+        "no_coverage",
+        "interpolated",
+        "analytic",
+    ];
 
     pub fn is_empty(self) -> bool {
         self.0 == 0
@@ -264,6 +272,8 @@ mod tests {
             CoverageFlags::EXTRAPOLATED,
             CoverageFlags::JIT,
             CoverageFlags::NO_COVERAGE,
+            CoverageFlags::INTERPOLATED,
+            CoverageFlags::ANALYTIC,
         ];
         assert_eq!(flags.len(), CoverageFlags::NAMES.len());
         for (bit, flag) in flags.iter().enumerate() {

@@ -3,11 +3,11 @@
 
 use std::{path::Path, sync::Arc};
 
-use anyhow::{ensure, Context, Result};
-use serde::{Deserialize, Serialize};
+use anyhow::{ensure, Result};
+use serde::Serialize;
 
 use super::config::ModelSpec;
-use super::contract::{AttnArchInput, AttnLayerwiseModel};
+use super::contract::{ArchGroupInput, AttnArchInput, AttnLayerwiseModel};
 use super::deepseek_v4_vllm::{
     attention_config, kv_cache_layout, step_head_configs, DeepseekV4ModelCfg,
 };
@@ -45,6 +45,19 @@ pub(crate) struct DeepseekV4AfdModel {
     lm_head: Op<SingleGemmKernel>,
     epilogue: CostTree,
     epilogue_flat: Vec<FlatCostNode>,
+}
+
+pub(crate) struct DecodeCase {
+    pub layer: usize,
+    pub group: ArchGroupInput,
+    pub conditions: AfdDecodeConditions,
+    input: DecodeInput,
+}
+
+impl DecodeCase {
+    pub fn has_epilogue(&self, model: &DeepseekV4AfdModel) -> bool {
+        self.layer + 1 == model.schedule.len()
+    }
 }
 
 pub(crate) fn build(
@@ -183,8 +196,8 @@ impl DeepseekV4AfdModel {
         &self.layers[self.schedule[index]]
     }
 
-    fn input(&self, batch: &AttnArchInput) -> Result<DecodeInput> {
-        let [group] = batch.groups.as_slice() else {
+    fn input(&self, groups: &[ArchGroupInput]) -> Result<DecodeInput> {
+        let [group] = groups else {
             anyhow::bail!("Flash-0731 AFD requires one attention group");
         };
         ensure!(
@@ -217,89 +230,118 @@ impl DeepseekV4AfdModel {
         inputs: Option<&mut Vec<SlotInput>>,
     ) -> LeafMetrics {
         let layer = self.layer(index);
-        let input = self.input(batch).expect("validated AFD decode input");
+        let input = self
+            .input(&batch.groups)
+            .expect("validated AFD decode input");
         slots.clear();
         slots.resize(layer.tree.n_slots(), LeafMetrics::ZERO);
         let mut ev = match inputs {
             Some(inputs) => Evaluator::with_inputs(slots, inputs),
             None => Evaluator::new(slots),
         };
-        let conditions = AfdDecodeConditions {
-            c128_boundary: Some(
-                input
-                    .decode_kv_lens
-                    .iter()
-                    .any(|history| (history + 1) % 128 == 0),
-            ),
-            ..Default::default()
-        };
+        let conditions = default_conditions(&input.decode_kv_lens);
         layer.eval(&input, Some(conditions), &mut ev);
         CostTree::aggregate(&layer.flat, slots, scratch)
     }
 
-    fn eval_epilogue(&self, rows: u32, ev: &mut Evaluator) {
-        // Keep the upstream mHC compound's sampled-row pricing for M1.
-        let mhc = MhcRmsNormKernelInput { num_tokens: rows };
-        let head = SingleGemmKernelInput { m: rows };
-        if rows == 0 {
+    fn eval_epilogue(&self, projection_rows: u32, valid_rows: u32, ev: &mut Evaluator) {
+        let mhc = MhcRmsNormKernelInput {
+            num_tokens: projection_rows,
+        };
+        let head = SingleGemmKernelInput { m: valid_rows };
+        if projection_rows == 0 {
             ev.skip_op(|| mhc.into());
-            ev.skip_op(|| head.into());
         } else {
             self.terminal_mhc.eval(&mhc, ev);
+        }
+        if valid_rows == 0 {
+            ev.skip_op(|| head.into());
+        } else {
             self.lm_head.eval(&head, ev);
         }
         assert_eq!(ev.filled(), self.epilogue.n_slots());
     }
 
-    pub(crate) fn inspect(&self, case: StructureCase) -> Result<StructureRecord> {
-        let layer = self
-            .schedule
-            .get(case.layer)
-            .map(|&index| &self.layers[index])
-            .context("layer outside Flash-0731 schedule")?;
+    pub(crate) fn prepare_case(
+        &self,
+        layer: usize,
+        group: ArchGroupInput,
+        conditions: Option<AfdDecodeConditions>,
+    ) -> Result<DecodeCase> {
         ensure!(
-            !case.decode_kv_lens.is_empty(),
+            layer < self.schedule.len(),
+            "layer {layer} outside Flash-0731 schedule"
+        );
+        let input = self.input(std::slice::from_ref(&group))?;
+        ensure!(
+            !input.decode_kv_lens.is_empty(),
             "expected at least one decode request"
         );
-        let rows = u32::try_from(case.decode_kv_lens.len())?;
-        let input = DecodeInput {
-            num_tokens: rows
-                .checked_add(case.padding_rows)
-                .context("projection rows overflow")?,
-            num_insert_tokens: rows,
-            decode_kv_lens: case.decode_kv_lens,
-            ..DecodeInput::default()
-        };
-        layer
+        self.layer(layer)
             .attention
             .check_input(&input)
             .map_err(anyhow::Error::msg)?;
-        let conditions = case.conditions;
+        let inferred = default_conditions(&input.decode_kv_lens);
+        let conditions = conditions.unwrap_or(inferred);
+        ensure!(
+            !self.attn_section(layer).starts_with("attn_c128")
+                || conditions.full_runtime_mode
+                || conditions.c128_boundary != Some(false)
+                || inferred.c128_boundary != Some(true),
+            "c128_boundary=false conflicts with a request crossing the HCA boundary"
+        );
+        Ok(DecodeCase {
+            layer,
+            group,
+            conditions,
+            input,
+        })
+    }
+
+    pub(crate) fn case_eval(&self, case: &DecodeCase, ev: &mut Evaluator) -> AfdAttentionActivity {
+        self.layer(case.layer)
+            .eval(&case.input, (!self.legacy).then_some(case.conditions), ev)
+    }
+
+    pub(crate) fn case_epilogue(&self, case: &DecodeCase, ev: &mut Evaluator) {
+        self.eval_epilogue(case.input.num_tokens, case.input.num_insert_tokens, ev);
+    }
+
+    pub(crate) fn case_tree(&self, case: &DecodeCase, epilogue: bool) -> &[FlatCostNode] {
+        if epilogue {
+            &self.epilogue_flat
+        } else {
+            &self.layer(case.layer).flat
+        }
+    }
+
+    pub(crate) fn inspect(&self, case: &DecodeCase) -> StructureRecord {
+        let layer = self.layer(case.layer);
         let mut metrics = vec![LeafMetrics::ZERO; layer.tree.n_slots()];
         let mut slot_inputs = Vec::new();
         let mut active = Vec::new();
         let mut ev = Evaluator::structure(&mut metrics, &mut slot_inputs, &mut active);
-        let attention = layer.eval(&input, (!self.legacy).then_some(conditions), &mut ev);
+        let attention = self.case_eval(case, &mut ev);
 
         let mut epilogue_inputs = Vec::new();
-        if case.layer + 1 == self.schedule.len() {
+        if case.has_epilogue(self) {
             let mut metrics = vec![LeafMetrics::ZERO; self.epilogue.n_slots()];
             let mut active = Vec::new();
             let mut ev = Evaluator::structure(&mut metrics, &mut epilogue_inputs, &mut active);
-            self.eval_epilogue(rows, &mut ev);
+            self.case_epilogue(case, &mut ev);
         }
 
-        Ok(StructureRecord {
+        StructureRecord {
             layer: case.layer,
             section: layer.section,
-            conditions,
+            conditions: case.conditions,
             slot_inputs,
             active,
             attention,
-            projection_rows: input.num_tokens,
-            valid_rows: rows,
+            projection_rows: case.group.batch_tokens,
+            valid_rows: case.group.decode_tokens,
             epilogue_inputs,
-        })
+        }
     }
 }
 
@@ -320,7 +362,9 @@ impl AttnLayerwiseModel for DeepseekV4AfdModel {
         self.layer(layer).section
     }
     fn check_attn_input(&self, input: &AttnArchInput) -> Result<(), String> {
-        let input = self.input(input).map_err(|error| error.to_string())?;
+        let input = self
+            .input(&input.groups)
+            .map_err(|error| error.to_string())?;
         self.layers[0].attention.check_input(&input)
     }
     fn attn_cost(
@@ -355,7 +399,11 @@ impl AttnLayerwiseModel for DeepseekV4AfdModel {
             Some(inputs) => Evaluator::with_inputs(slots, inputs),
             None => Evaluator::new(slots),
         };
-        self.eval_epilogue(batch.groups[0].decode_tokens, &mut ev);
+        self.eval_epilogue(
+            batch.groups[0].batch_tokens,
+            batch.groups[0].decode_tokens,
+            &mut ev,
+        );
         CostTree::aggregate(&self.epilogue_flat, slots, scratch)
     }
     fn cost_log_manifest(&self) -> CostManifestDoc {
@@ -368,15 +416,11 @@ impl AttnLayerwiseModel for DeepseekV4AfdModel {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct StructureCase {
-    pub layer: usize,
-    decode_kv_lens: Vec<u32>,
-    #[serde(default)]
-    padding_rows: u32,
-    #[serde(default)]
-    conditions: AfdDecodeConditions,
+fn default_conditions(histories: &[u32]) -> AfdDecodeConditions {
+    AfdDecodeConditions {
+        c128_boundary: Some(histories.iter().any(|history| (history + 1) % 128 == 0)),
+        ..Default::default()
+    }
 }
 
 #[derive(Serialize)]

@@ -236,6 +236,7 @@ pub struct Evaluator<'a> {
     /// [`Self::push`] never invokes its closure → no clone.
     inputs: Option<&'a mut Vec<SlotInput>>,
     active: Option<&'a mut Vec<bool>>,
+    structure_only: bool,
 }
 
 impl<'a> Evaluator<'a> {
@@ -245,6 +246,7 @@ impl<'a> Evaluator<'a> {
             cursor: 0,
             inputs: None,
             active: None,
+            structure_only: false,
         }
     }
 
@@ -258,11 +260,23 @@ impl<'a> Evaluator<'a> {
             cursor: 0,
             inputs: Some(inputs),
             active: None,
+            structure_only: false,
         }
     }
 
     /// Record the same slot walk without looking up any kernel timing.
     pub fn structure(
+        buf: &'a mut [LeafMetrics],
+        inputs: &'a mut Vec<SlotInput>,
+        active: &'a mut Vec<bool>,
+    ) -> Self {
+        let mut evaluator = Self::with_activity(buf, inputs, active);
+        evaluator.structure_only = true;
+        evaluator
+    }
+
+    /// Capture executed and skipped slots alongside their priced inputs.
+    pub fn with_activity(
         buf: &'a mut [LeafMetrics],
         inputs: &'a mut Vec<SlotInput>,
         active: &'a mut Vec<bool>,
@@ -278,8 +292,10 @@ impl<'a> Evaluator<'a> {
         cost: impl FnOnce() -> LeafMetrics,
         input: impl FnOnce() -> SlotInput,
     ) {
-        let metrics = if let Some(active) = &mut self.active {
+        if let Some(active) = &mut self.active {
             active.push(true);
+        }
+        let metrics = if self.structure_only {
             LeafMetrics::ZERO
         } else {
             cost()

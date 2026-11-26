@@ -103,7 +103,7 @@ fn canonical_counts(
 
 /// The profiler's logical bytes: q, each selected cache row and its index, the
 /// per-request valid counts, the output and lse, and the head sinks.
-fn logical_bytes(
+pub(crate) fn logical_bytes(
     config: &CompressedSparseMlaDecodeKernelConfig,
     input: &CompressedSparseMlaDecodeKernelInput,
 ) -> f64 {
@@ -124,6 +124,19 @@ fn logical_bytes(
             * (f64::from(config.value_dim.get()) * f64::from(config.output_dtype.size_bytes())
                 + 4.0)
         + heads * 4.0
+}
+
+pub(crate) fn matches_profile_counts(input: &CompressedSparseMlaDecodeKernelInput) -> bool {
+    let Some((&swa, &extra)) = input
+        .swa_valid_counts
+        .first()
+        .zip(input.extra_valid_counts.first())
+    else {
+        return false;
+    };
+    swa == (swa + extra).min(128)
+        && input.swa_valid_counts.iter().all(|&count| count == swa)
+        && input.extra_valid_counts.iter().all(|&count| count == extra)
 }
 
 pub struct CompressedSparseMlaDecodeSpec;

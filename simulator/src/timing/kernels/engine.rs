@@ -355,13 +355,16 @@ impl<S: KernelSpec> Kernel<S> {
                     })
                     .collect()
             };
-            let (cache, warnings) = BackendCache::fit(
+            let (mut cache, warnings) = BackendCache::fit(
                 S::KIND,
                 backend,
                 S::cache_kind(backend),
                 &sweep_grid,
                 &samples,
             )?;
+            if bridge.is_offline_profiles() {
+                cache.track_profile_grid(&sweep_grid, &samples);
+            }
             backend_caches.push(cache);
             outlier_warnings.extend(warnings);
             // Per-backend progress: one line per profile.db query (the slow unit).

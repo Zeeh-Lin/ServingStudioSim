@@ -15,6 +15,7 @@ use crate::timing::sweep::SweepGrid;
 pub(crate) struct BackendCache {
     cache: Box<dyn Cache>,
     bounds: Vec<(f64, f64)>,
+    profile_grid: Option<(Vec<Vec<f64>>, Vec<bool>)>,
 }
 
 impl BackendCache {
@@ -36,7 +37,21 @@ impl BackendCache {
                     })
             })
             .collect();
-        Ok((Self { cache, bounds }, warnings))
+        Ok((
+            Self {
+                cache,
+                bounds,
+                profile_grid: None,
+            },
+            warnings,
+        ))
+    }
+
+    pub(crate) fn track_profile_grid(&mut self, grid: &SweepGrid, samples: &[KernelMetrics]) {
+        self.profile_grid = Some((
+            grid.axes().to_vec(),
+            samples.iter().map(KernelMetrics::is_finite).collect(),
+        ));
     }
 
     /// Whether `sweep` lies within every axis's profiled range.
@@ -71,7 +86,17 @@ impl BackendCache {
     /// Metrics fast path for CostTree eval — the caller (`Kernel::eval`)
     /// selects best-of-N itself. See `Cache::eval`.
     pub(crate) fn eval(&self, sweep: &[f64]) -> LeafMetrics {
-        self.cache.eval(sweep)
+        let mut leaf = self.cache.eval(sweep);
+        if let Some((axes, valid)) = &self.profile_grid {
+            let sample = axes.iter().zip(sweep).try_fold(0, |index, (axis, x)| {
+                let offset = axis.iter().position(|point| point == x)?;
+                Some(index * axis.len() + offset)
+            });
+            if !sample.is_some_and(|index| valid[index]) && (leaf.coverage.is_empty()) {
+                leaf.coverage |= CoverageFlags::INTERPOLATED;
+            }
+        }
+        leaf
     }
 
     /// Peak achieved rates over this backend's fitted grid — see
@@ -115,6 +140,30 @@ mod tests {
         // Midpoint between the two profiled times (1.0, 3.0) → 2.0 ms.
         let leaf = cache.eval(&[1.5]);
         assert_eq!(leaf.m.time_ms, 2.0);
+    }
+
+    #[test]
+    fn offline_coverage_distinguishes_a_sample_from_an_interior_estimate() {
+        let grid = SweepGrid::new(vec![vec![1.0, 2.0, 3.0]]);
+        let samples = [sample(1.0), KernelMetrics::non_finite(), sample(3.0)];
+        let (mut cache, _) = BackendCache::fit(
+            "single_gemm",
+            "torch",
+            CacheKind::Cache1DLinear,
+            &grid,
+            &samples,
+        )
+        .unwrap();
+        cache.track_profile_grid(&grid, &samples);
+        assert!(cache.eval(&[1.0]).coverage.is_empty());
+        assert!(cache
+            .eval(&[2.0])
+            .coverage
+            .contains(CoverageFlags::INTERPOLATED));
+        assert!(cache
+            .eval(&[4.0])
+            .coverage
+            .contains(CoverageFlags::EXTRAPOLATED));
     }
 
     #[test]

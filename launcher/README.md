@@ -747,6 +747,21 @@ takes them off before dispatch): `--no-gpu`, and `--remote NAME` with repeatable
   and needs no GPU. `alignment timing-predict --dry-run` builds the measured
   cases in a scratch directory and runs the same check. A real run also checks
   every case before costing the first, so a bad case writes no rows.
+- With the `deepseek_v4_afd_attn` selector, `timing-predict` uses the existing
+  H200 profiles and fits available samples on CPU. Dry run lists missing grid
+  samples. Both timed and structural modes accept the same decode-only cases.
+  For example, `{"layer":2,"groups":[{"decode_kv_lens":[128,4096]}],"padding_rows":2}`
+  projects four rows and inserts two KV rows. Each length is the resident KV
+  length before this step. The optional `projection_rows` can specify padding
+  directly, and `valid_rows` can assert the decode request count. `conditions`
+  can specify `stream_capturing`, `full_runtime_mode` and `c128_boundary`.
+  Omitting `conditions` uses eager mode and infers the HCA boundary. An omitted
+  or null boundary in an explicit conditions object means unknown metadata.
+  Run `simulator timing-predict CONFIG --structure` to inspect the case without
+  opening the profile database. The timed run writes `prediction.afd.json` with
+  per-leaf shapes and timing sources, modeled critical path in microseconds,
+  and a separate final FFN return epilogue. When `complete` is false, `modeled_us`
+  and the standard Parquet totals cover the priced work.
 - Every first-class output root gets `artifact.meta.json` with one explicit kind:
   `simulation_run`, `simulation_sweep`, `timing_prediction`, `alignment_bundle`,
   `kernel_profile`, or `kernel_measurement`. Analyzer uses this marker as its only

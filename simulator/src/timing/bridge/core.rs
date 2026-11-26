@@ -252,6 +252,7 @@ impl<T> PyErrExt<T> for Result<T, pyo3::PyErr> {
 /// so one bridge serves kernels modeling different GPUs.
 #[derive(Clone, Debug)]
 pub struct PerfApiBridge {
+    offline_profiles: bool,
     /// `Some(..)` puts the bridge in dry-run mode: `Kernel::build` counts missing
     /// specs into this report instead of fitting caches (see `enable_dry_run`).
     /// Interior-mutable because `build` borrows the bridge by `&` only.
@@ -288,6 +289,7 @@ pub struct PerfApiBridge {
 impl PerfApiBridge {
     pub fn new() -> Result<Self, PerfApiError> {
         let bridge = Self {
+            offline_profiles: false,
             dry_run: RefCell::new(None),
             backend_overrides: RefCell::new(None),
             active_pool: RefCell::new(None),
@@ -303,12 +305,25 @@ impl PerfApiBridge {
     /// commands that need a model's cost tree and nothing measured.
     pub fn structure_only() -> Self {
         Self {
+            offline_profiles: false,
             dry_run: RefCell::new(None),
             backend_overrides: RefCell::new(None),
             active_pool: RefCell::new(None),
             enumerate: RefCell::new(Some(Vec::new())),
             config_records: RefCell::new(None),
         }
+    }
+
+    /// Fit whatever profile samples are available without collecting new rows.
+    /// The offline caller is responsible for reporting incomplete coverage.
+    pub(crate) fn offline_profiles() -> Result<Self, PerfApiError> {
+        let mut bridge = Self::new()?;
+        bridge.offline_profiles = true;
+        Ok(bridge)
+    }
+
+    pub(crate) fn is_offline_profiles(&self) -> bool {
+        self.offline_profiles
     }
 
     /// Switch the bridge into dry-run mode: subsequent `Kernel::build` calls only
@@ -620,7 +635,7 @@ impl PerfApiBridge {
                 .getattr(fn_name.as_str())
                 .and_then(|func| func.call((py_specs,), Some(kwargs)))
                 .py_err()?;
-            py_results_to_metrics(kind, backend, &payloads, results)
+            py_results_to_metrics(kind, backend, &payloads, results, self.offline_profiles)
         })
     }
 
@@ -744,6 +759,7 @@ impl PerfApiBridge {
     /// exercise pure bridge state with no live perf_api / GIL.
     pub(crate) fn new_uninit_for_test() -> Self {
         Self {
+            offline_profiles: false,
             dry_run: RefCell::new(None),
             backend_overrides: RefCell::new(None),
             active_pool: RefCell::new(None),
@@ -804,6 +820,7 @@ fn py_results_to_metrics(
     backend: &str,
     specs: &[ArgsPayload],
     results: &PyAny,
+    allow_missing: bool,
 ) -> Result<Vec<KernelMetrics>, PerfApiError> {
     let result_len = results.len().py_err()?;
     if result_len != specs.len() {
@@ -822,6 +839,10 @@ fn py_results_to_metrics(
             .and_then(|name| name.extract::<String>())
             .py_err()?;
         if class_name == "MissingEntry" {
+            if allow_missing {
+                metrics.push(KernelMetrics::non_finite());
+                continue;
+            }
             return Err(PerfApiError::MissingEntry {
                 kind,
                 backend: backend.to_string(),

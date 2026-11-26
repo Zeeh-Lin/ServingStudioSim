@@ -53,7 +53,6 @@ use crate::arch::contract::{
     IterwiseUnifiedModel, SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput,
     SpeculativeUnifiedModel, UnifiedArchInput,
 };
-use crate::arch::deepseek_v4_afd::{self, StructureCase};
 use crate::arch::{AttnArchSel, FfnArchSel, IterArchSel};
 use crate::common::{Time, TooLong, WorkerId};
 use crate::deployment::BackendOverrides;
@@ -63,6 +62,8 @@ use crate::timing::bridge::{
 };
 use crate::timing::{CostManifestDoc, PerfApiBridge};
 use crate::worker::CostBuffers;
+
+mod deepseek_v4;
 
 /// The AFD deployment's dotted-leaf prefix (see `deployment/afd.rs`). Predicting
 /// the attn / ffn arches under the same name makes a predicted manifest's leaf
@@ -385,8 +386,8 @@ fn ensure_prefill_fits(prefix: u32, append: u32, max_model_len: u32) -> Result<(
 /// How `run_timing_predict` treats the cases once they are validated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PredictMode {
-    /// Fill the `profile.db` rows the model is missing in one collect pass, then
-    /// cost every case and write the artifacts.
+    /// Cost every case and write the artifacts. Flash-0731 AFD uses the
+    /// available offline rows. Other models fill missing profile rows first.
     Run,
     /// Build the model on the dry-run bridge and validate every case, then report
     /// the `profile.db` specs a real run would have to measure. Evaluates nothing
@@ -404,7 +405,8 @@ pub enum PredictMode {
 /// Every case is lowered and checked against the model before the first one is
 /// costed, so a bad case fails the run before any row is written.
 ///
-/// A real run builds the model twice, the same way `build-cache-only` followed
+/// Flash-0731 AFD fits the existing profile rows and reports any unsupported
+/// costs. For other models, a real run builds the model twice, the same way `build-cache-only` followed
 /// by `run` does. The first build is [`fill_missing_profiles`]' collect walk:
 /// it records every missing spec, checks the cases, and then measures all the
 /// misses in one batch across the GPUs. The second build, on a strict bridge
@@ -422,27 +424,7 @@ pub fn run_timing_predict(
 ) -> Result<()> {
     let cfg: PredictConfig = parse_config_file(config_path)?;
     if let PredictMode::Structure { original_worklet } = mode {
-        let PredictArchSel::Attn(AttnArchSel::DeepseekV4AfdAttn { model }) = &cfg.arch else {
-            anyhow::bail!("structure cases require the deepseek_v4_afd_attn selector");
-        };
-        let bridge = PerfApiBridge::structure_only();
-        let model =
-            deepseek_v4_afd::build(model, &cfg.gpu, AFD_MODEL_NAME, &bridge, original_worklet)?;
-        let cases: Vec<StructureCase> = load_cases(&cfg.cases_file, config_path)?;
-        let records = cases
-            .into_iter()
-            .enumerate()
-            .map(|(index, case)| model.inspect(case).with_context(|| format!("case {index}")))
-            .collect::<Result<Vec<_>>>()?;
-        let document = serde_json::json!({
-            "cost_manifest": model.cost_log_manifest(),
-            "records": records,
-            "layers": (0..model.num_layers() as usize).map(|index| model.attn_section(index)).collect::<Vec<_>>(),
-            "a_to_f_bytes_per_row": model.attn_to_ffn_bytes_per_token(),
-            "f_to_a_bytes_per_row": model.attn_to_ffn_bytes_per_token() - 4,
-        });
-        println!("{}", serde_json::to_string(&document)?);
-        return Ok(());
+        return deepseek_v4::print_structure(&cfg, config_path, original_worklet);
     }
     if mode == PredictMode::DryRun {
         let bridge = PerfApiBridge::new().context("starting the PyO3 perf_api bridge")?;
@@ -459,10 +441,17 @@ pub fn run_timing_predict(
         return Ok(());
     }
 
-    fill_missing_profiles(|collect_bridge| {
-        predict_cases(&cfg, config_path, collect_bridge, None).map(|_| ())
-    })?;
-    let bridge = PerfApiBridge::new().context("starting the PyO3 perf_api bridge")?;
+    let bridge = if matches!(
+        &cfg.arch,
+        PredictArchSel::Attn(AttnArchSel::DeepseekV4AfdAttn { .. })
+    ) {
+        PerfApiBridge::offline_profiles()?
+    } else {
+        fill_missing_profiles(|collect_bridge| {
+            predict_cases(&cfg, config_path, collect_bridge, None).map(|_| ())
+        })?;
+        PerfApiBridge::new().context("starting the PyO3 perf_api bridge")?
+    };
     let (num_cases, gpu_count) = predict_cases(&cfg, config_path, &bridge, Some(&cfg.log_dir))?;
     write_prediction_provenance(&cfg.log_dir, &cfg.gpu, gpu_count)?;
     // Each `run_*_cases` dropped its `CostBuffers`, flushing and joining the writer.
@@ -571,6 +560,9 @@ fn predict_cases(
                 run_speculative_iter_cases(&*model, inputs, log_dir);
             }
             (case_count, model.gpus_per_replica())
+        }
+        PredictArchSel::Attn(AttnArchSel::DeepseekV4AfdAttn { .. }) => {
+            deepseek_v4::predict(cfg, config_path, bridge, cost_log_dir)?
         }
         PredictArchSel::Attn(sel) => {
             let _scope = bridge.with_backend_overrides("attn", cfg.backends.get("attn"));

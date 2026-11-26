@@ -108,7 +108,10 @@ fn canonical_input(
 
 /// The profiler's logical bytes: each active row's window of fp32 state pairs
 /// and its stored cache row, and every row's metadata and saved partial state.
-fn logical_bytes(config: &KvCompressStoreKernelConfig, input: &KvCompressStoreKernelInput) -> f64 {
+pub(crate) fn logical_bytes(
+    config: &KvCompressStoreKernelConfig,
+    input: &KvCompressStoreKernelInput,
+) -> f64 {
     let ratio = config.compress_ratio;
     let head_dim = config.head_dim.get();
     // (compression window, state width, cache row bytes), as the runners set them.
@@ -123,6 +126,17 @@ fn logical_bytes(config: &KvCompressStoreKernelConfig, input: &KvCompressStoreKe
         + active * f64::from(row_bytes)
         + rows * 28.0
         + rows * f64::from(state_width * 20 + 16)
+}
+
+pub(crate) fn matches_profile_topology(
+    config: &KvCompressStoreKernelConfig,
+    input: &KvCompressStoreKernelInput,
+) -> bool {
+    let (rows, active) = input.work(config.compress_ratio);
+    let canonical = canonical_input(rows, active, config.compress_ratio);
+    input.row_positions == canonical.row_positions
+        && input.row_request_ids == canonical.row_request_ids
+        && input.state_block_table_width == canonical.state_block_table_width
 }
 
 pub struct KvCompressStoreSpec;
