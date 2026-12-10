@@ -150,6 +150,15 @@ def test_resolve_gpu_spec_maps_aliases_and_dense_peaks() -> None:
     assert resolve_gpu_spec("Totally Made Up GPU") is None
 
 
+def test_resolve_gpu_spec_resolves_a100_pcie_80gb_without_sxm_confusion() -> None:
+    resolved = resolve_gpu_spec("NVIDIA A100 80GB PCIe")
+    assert resolved is not None
+    assert resolved.canonical_name == "A100-PCIe-80GB"
+    assert resolved.mem_bandwidth_gbps == 1935.0
+    assert resolved.compute_capability == (8, 0)
+    assert resolved.interconnect == "PCIe 4.0"
+
+
 def test_dense_peak_tflops_reads_fp4_for_nvfp4_and_none_without_it() -> None:
     b200 = resolve_gpu_spec("NVIDIA B200")
     assert b200 is not None and b200.fp4_tflops == 9000.0

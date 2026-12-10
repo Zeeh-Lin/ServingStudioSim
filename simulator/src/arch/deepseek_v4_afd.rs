@@ -67,9 +67,16 @@ pub(crate) fn build(
     bridge: &PerfApiBridge,
     legacy: bool,
 ) -> Result<DeepseekV4AfdModel> {
+    let supported = matches!(
+        (
+            crate::common::gpu::compute_capability(gpu),
+            crate::common::gpu::canonical_name(gpu),
+        ),
+        (Some((9, 0)), Some("H200-SXM-141GB")) | (Some((8, 0)), Some("A100-PCIe-80GB"))
+    );
     ensure!(
-        gpu == "NVIDIA H200",
-        "Flash-0731 AFD currently models NVIDIA H200"
+        supported,
+        "Flash-0731 AFD currently supports NVIDIA H200 (H200-SXM-141GB) and A100-PCIe-80GB, got {gpu:?}"
     );
     let config = DeepseekV4ModelCfg::from_json(Path::new(&spec.model_config), spec)?;
     let mut layers: Vec<Layer> = Vec::new();
@@ -435,4 +442,54 @@ pub(crate) struct StructureRecord {
     projection_rows: u32,
     valid_rows: u32,
     epilogue_inputs: Vec<SlotInput>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::timing::CoverageFlags;
+
+    fn flash_spec() -> ModelSpec {
+        ModelSpec {
+            model_config: concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/model/config/deepseek_v4_flash_0731.json"
+            )
+            .to_string(),
+            num_layers: None,
+            sim_num_layers: None,
+            fp8: true,
+        }
+    }
+
+    #[test]
+    fn builds_for_a100_pcie_and_rejects_unsupported_gpus() {
+        let spec = flash_spec();
+        let bridge = PerfApiBridge::new_uninit_for_test();
+        bridge.enable_enumerate();
+
+        for gpu in ["A100-PCIe-80GB", "NVIDIA A100 80GB PCIe"] {
+            let model = build(&spec, gpu, "afd", &bridge, false)
+                .unwrap_or_else(|err| panic!("expected {gpu} to build: {err}"));
+            assert_eq!(model.num_layers(), 43);
+            let input = AttnArchInput {
+                groups: vec![ArchGroupInput {
+                    batch_tokens: 2,
+                    prefill_tokens: 0,
+                    decode_tokens: 2,
+                    prefill_chunk_pairs: Vec::new(),
+                    decode_kv_lens: vec![127, 4096],
+                    total_kv_len: 4223,
+                }],
+            };
+            let mut slots = Vec::new();
+            let mut scratch = Vec::new();
+            let metrics = model.attn_cost(2, &input, &mut slots, &mut scratch);
+            assert!(metrics.coverage.contains(CoverageFlags::NO_COVERAGE));
+            assert_eq!(metrics.m.time_ms, 0.0);
+        }
+
+        assert!(build(&spec, "NVIDIA B200", "afd", &bridge, false).is_err());
+        assert!(build(&spec, "Unknown GPU", "afd", &bridge, false).is_err());
+    }
 }

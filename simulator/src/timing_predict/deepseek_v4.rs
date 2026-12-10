@@ -140,6 +140,8 @@ fn run_cases(
         &manifest,
         1.0,
     );
+    let allow_h200_analytic =
+        crate::common::gpu::canonical_name(gpu) == Some("H200-SXM-141GB");
     let mut now = Time::from_ms(0.0);
     let mut records = Vec::with_capacity(cases.len());
     for (index, case) in cases.iter().enumerate() {
@@ -190,6 +192,7 @@ fn run_cases(
                         slots,
                         activity.as_ref(),
                         is_epilogue,
+                        allow_h200_analytic,
                     );
                     let total = CostTree::aggregate(tree, slots, scratch);
                     *output = Some(segment.finish(scratch));

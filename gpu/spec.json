@@ -53,10 +53,8 @@
       "name": "A100-SXM4-80GB",
       "aliases": [
         "NVIDIA A100",
-        "A100",
         "A100-SXM",
-        "A100-SXM4",
-        "A100-80GB"
+        "A100-SXM4"
       ],
       "vendor": "NVIDIA",
       "architecture": "Ampere",
@@ -101,14 +99,19 @@
     },
     {
       "name": "A100-PCIe-80GB",
-      "aliases": [],
+      "aliases": [
+        "NVIDIA A100 80GB PCIe",
+        "NVIDIA A100-PCIE-80GB",
+        "A100-PCIE-80GB"
+      ],
       "vendor": "NVIDIA",
       "architecture": "Ampere",
       "compute_capability": "8.0",
+      "sm_count": 108,
       "year": 2020,
       "mem_size_gb": 80,
       "mem_type": "HBM2e",
-      "mem_bandwidth_gbps": 2039,
+      "mem_bandwidth_gbps": 1935,
       "fp16_tflops": 312,
       "fp8_tflops": null,
       "bf16_tflops": 312,

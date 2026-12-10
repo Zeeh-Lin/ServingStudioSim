@@ -13,6 +13,26 @@ pub fn compute_capability(gpu_name: &str) -> Option<(u32, u32)> {
     BY_NAME.get_or_init(load).get(&key(gpu_name)).copied()
 }
 
+/// The canonical catalog name of a GPU (`gpu/spec.json` `name`), looked up by
+/// catalog name or alias (trimmed, ignoring ASCII case). `None` for an unknown
+/// GPU.
+pub fn canonical_name(gpu_name: &str) -> Option<&'static str> {
+    static BY_NAME: OnceLock<HashMap<String, &'static str>> = OnceLock::new();
+    BY_NAME
+        .get_or_init(|| {
+            let mut by_name = HashMap::new();
+            for gpu in catalog() {
+                let canonical: &'static str = Box::leak(gpu.name.clone().into_boxed_str());
+                for name in std::iter::once(gpu.name).chain(gpu.aliases) {
+                    by_name.entry(key(&name)).or_insert(canonical);
+                }
+            }
+            by_name
+        })
+        .get(&key(gpu_name))
+        .copied()
+}
+
 /// The GPU's streaming-multiprocessor count, by catalog name or alias as
 /// [`compute_capability`]. `None` when the catalog does not record it. A
 /// kernel that launches one CTA per row runs in waves of this many rows.
@@ -82,12 +102,14 @@ fn load() -> HashMap<String, (u32, u32)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_capability, sm_count};
+    use super::{canonical_name, compute_capability, sm_count};
 
     #[test]
     fn sm_count_resolves_where_the_catalog_records_it() {
         assert_eq!(sm_count("NVIDIA B200"), Some(148));
         assert_eq!(sm_count("nvidia h200"), Some(132));
+        assert_eq!(sm_count("NVIDIA A100 80GB PCIe"), Some(108));
+        assert_eq!(sm_count("A100-PCIe-80GB"), Some(108));
         assert_eq!(sm_count("A100-SXM4-80GB"), None);
         assert_eq!(sm_count("No Such GPU"), None);
     }
@@ -95,6 +117,10 @@ mod tests {
     #[test]
     fn names_and_aliases_resolve_to_the_catalog_capability() {
         assert_eq!(compute_capability("NVIDIA H200"), Some((9, 0)));
+        assert_eq!(compute_capability("NVIDIA A100 80GB PCIe"), Some((8, 0)));
+        assert_eq!(compute_capability("A100-PCIe-80GB"), Some((8, 0)));
+        assert_eq!(canonical_name("NVIDIA A100 80GB PCIe"), Some("A100-PCIe-80GB"));
+        assert_eq!(canonical_name("A100-PCIe-80GB"), Some("A100-PCIe-80GB"));
         assert_eq!(compute_capability("B200-SXM-180GB"), Some((10, 0)));
         assert_eq!(compute_capability("NVIDIA B300"), Some((10, 3)));
         assert_eq!(compute_capability("  nvidia h200 "), Some((9, 0)));

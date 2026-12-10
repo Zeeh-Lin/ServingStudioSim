@@ -38,6 +38,7 @@ impl<'a> Leaf<'a> {
         active: bool,
         metric: &mut LeafMetrics,
         histories: &[u32],
+        allow_h200_analytic: bool,
     ) -> Self {
         let mut work = Work::default();
         let mut backend = None;
@@ -56,13 +57,18 @@ impl<'a> Leaf<'a> {
             let (logical_work, matches_profile_shape) = describe_work(desc, input, histories);
             work = logical_work;
             if metric.coverage.contains(CoverageFlags::NO_COVERAGE) || metric.m.time_ms <= 0.0 {
-                if let Some(us) = work.estimate_us() {
-                    *metric = LeafMetrics::ZERO;
-                    metric.coverage = CoverageFlags::ANALYTIC;
-                    metric.m.time_ms = (us / US_PER_MS) as f32;
-                    metric.m.flops = work.flops.unwrap_or_default() as f32;
-                    metric.m.bytes = work.logical_bytes.unwrap_or_default() as f32;
-                    "analytic"
+                if allow_h200_analytic {
+                    if let Some(us) = work.estimate_us() {
+                        *metric = LeafMetrics::ZERO;
+                        metric.coverage = CoverageFlags::ANALYTIC;
+                        metric.m.time_ms = (us / US_PER_MS) as f32;
+                        metric.m.flops = work.flops.unwrap_or_default() as f32;
+                        metric.m.bytes = work.logical_bytes.unwrap_or_default() as f32;
+                        "analytic"
+                    } else {
+                        *metric = LeafMetrics::MISS;
+                        "missing"
+                    }
                 } else {
                     *metric = LeafMetrics::MISS;
                     "missing"
@@ -118,6 +124,7 @@ impl<'a> Segment<'a> {
         metrics: &mut [LeafMetrics],
         activity: Option<&AfdAttentionActivity>,
         epilogue: bool,
+        allow_h200_analytic: bool,
     ) -> Self {
         assert_eq!(manifest.slots.len(), inputs.len());
         assert_eq!(active.len(), inputs.len());
@@ -128,7 +135,14 @@ impl<'a> Segment<'a> {
             .zip(active)
             .zip(metrics)
             .map(|(((desc, input), active), metric)| {
-                Leaf::new(desc, input, active, metric, &case.group.decode_kv_lens)
+                Leaf::new(
+                    desc,
+                    input,
+                    active,
+                    metric,
+                    &case.group.decode_kv_lens,
+                    allow_h200_analytic,
+                )
             })
             .collect();
         let mut activity_only = Vec::new();
@@ -228,13 +242,19 @@ fn trace_path(
 pub(super) fn write(log_dir: &Path, gpu: &str, records: Vec<Value>) -> Result<()> {
     let path = log_dir.join("prediction.afd.json");
     let tmp = path.with_extension("json.tmp");
+    let canonical = crate::common::gpu::canonical_name(gpu);
+    let target = match canonical {
+        Some("H200-SXM-141GB") => "single NVIDIA H200 SXM",
+        Some("A100-PCIe-80GB") => "single NVIDIA A100 80GB PCIe",
+        _ => gpu,
+    };
     let document = json!({
         "schema_version": 1,
         "model": "DeepSeek-V4-Flash-0731",
         "gpu_name": gpu,
-        "target": "single NVIDIA H200 SXM",
+        "target": target,
         "timing": "offline profile-based prediction",
-        "analytic_assumptions": analytic_assumptions(),
+        "analytic_assumptions": (canonical == Some("H200-SXM-141GB")).then(analytic_assumptions),
         "records": records,
     });
     fs::write(&tmp, serde_json::to_vec_pretty(&document)?)
@@ -253,4 +273,78 @@ pub(super) fn write(log_dir: &Path, gpu: &str, records: Vec<Value>) -> Result<()
         path.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arch::config::ModelSpec;
+    use crate::arch::contract::{ArchGroupInput, AttnLayerwiseModel};
+    use crate::arch::deepseek_v4_afd;
+    use crate::timing::{CostTree, Evaluator, PerfApiBridge};
+
+    #[test]
+    fn missing_a100_profiles_stay_incomplete_without_h200_analytic_fallback() {
+        let spec = ModelSpec {
+            model_config: concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/model/config/deepseek_v4_flash_0731.json"
+            )
+            .to_string(),
+            num_layers: None,
+            sim_num_layers: None,
+            fp8: true,
+        };
+        let bridge = PerfApiBridge::new_uninit_for_test();
+        bridge.enable_enumerate();
+        let model = deepseek_v4_afd::build(&spec, "NVIDIA A100 80GB PCIe", "afd", &bridge, false)
+            .expect("build A100 AFD model");
+        let group = ArchGroupInput {
+            batch_tokens: 2,
+            prefill_tokens: 0,
+            decode_tokens: 2,
+            prefill_chunk_pairs: Vec::new(),
+            decode_kv_lens: vec![127, 4096],
+            total_kv_len: 4223,
+        };
+        let case = model.prepare_case(2, group.clone(), None).expect("prepare case");
+        let manifest = model.cost_log_manifest();
+        let desc = &manifest
+            .sections
+            .iter()
+            .find(|entry| entry.section == model.attn_section(2))
+            .expect("layer 2 section")
+            .manifest;
+        let mut slots = vec![LeafMetrics::MISS; desc.slots.len()];
+        let mut scratch = Vec::new();
+        let mut inputs = Vec::new();
+        let mut active = Vec::new();
+        let mut ev = Evaluator::with_activity(&mut slots, &mut inputs, &mut active);
+        let activity = model.case_eval(&case, &mut ev);
+        let segment = Segment::new(
+            &case,
+            desc,
+            &inputs,
+            active,
+            &mut slots,
+            Some(&activity),
+            false,
+            false,
+        );
+        let tree = model.case_tree(&case, false);
+        let _ = CostTree::aggregate(tree, &slots, &mut scratch);
+        let summary = segment.finish(&scratch);
+        assert_eq!(summary["complete"], json!(false));
+        assert_eq!(summary["time_us"], Value::Null);
+        assert_eq!(summary["modeled_us"], json!(0.0));
+        let active_sources: Vec<_> = summary["leaves"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|leaf| leaf["active"] == json!(true))
+            .map(|leaf| leaf["source"].as_str().unwrap())
+            .collect();
+        assert!(!active_sources.is_empty());
+        assert!(active_sources.iter().all(|&src| src == "missing"));
+    }
 }
