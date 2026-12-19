@@ -21,6 +21,8 @@ pub(super) struct Work {
     pub(super) logical_bytes: Option<f64>,
     weight_bytes: Option<f64>,
     #[serde(skip)]
+    extra_launches: u32,
+    #[serde(skip)]
     tflops: Option<f64>,
 }
 
@@ -31,7 +33,7 @@ impl Work {
             .flops
             .zip(self.tflops)
             .map_or(0.0, |(flops, rate)| flops / (rate * 1_000_000.0));
-        Some(compute_us.max(memory_us) + FIXED_US)
+        Some(compute_us.max(memory_us) + FIXED_US * (1.0 + f64::from(self.extra_launches)))
     }
 }
 
@@ -48,6 +50,7 @@ fn gemm(m: u32, n: u32, k: u32, input: DType, output: DType) -> Work {
         flops: Some(2.0 * m * n * k),
         logical_bytes: Some(m * k * b + weights + m * n * f64::from(output.size_bytes())),
         weight_bytes: Some(weights),
+        extra_launches: 0,
         tflops,
     }
 }
@@ -56,6 +59,17 @@ fn gemm(m: u32, n: u32, k: u32, input: DType, output: DType) -> Work {
 /// whether its physical inputs actually match, even when the coordinates do.
 pub(super) fn describe_work(slot: &LeafDesc, input: &SlotInput, histories: &[u32]) -> (Work, bool) {
     match input {
+        SlotInput::BatchedGemm(input) => {
+            let cfg: crate::timing::kernels::BatchedGemmKernelConfig =
+                serde_json::from_value(slot.kernel_config.clone())
+                    .expect("grouped GEMM manifest config");
+            let mut work = gemm(input.m, cfg.n.get(), cfg.k.get(), cfg.dtype, DType::Bf16);
+            let groups = f64::from(cfg.num_batches.get());
+            work.flops = work.flops.map(|v| v * groups);
+            work.logical_bytes = work.logical_bytes.map(|v| v * groups);
+            work.weight_bytes = work.weight_bytes.map(|v| v * groups);
+            (work, true)
+        }
         SlotInput::Gemm(input) => {
             let cfg: crate::timing::kernels::SingleGemmKernelConfig =
                 serde_json::from_value(slot.kernel_config.clone()).expect("GEMM manifest config");
@@ -114,6 +128,7 @@ pub(super) fn describe_work(slot: &LeafDesc, input: &SlotInput, histories: &[u32
                     .expect("compressor manifest config");
             (
                 Work {
+                    extra_launches: u32::from(!input.save_only),
                     logical_bytes: Some(compress::logical_bytes(&cfg, input)),
                     ..Work::default()
                 },

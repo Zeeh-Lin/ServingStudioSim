@@ -301,6 +301,7 @@ impl DeepseekV4AfdModel {
         let conditions = conditions.unwrap_or(inferred);
         ensure!(
             !self.attn_section(layer).starts_with("attn_c128")
+                || conditions.stream_capturing
                 || conditions.full_runtime_mode
                 || conditions.c128_boundary != Some(false)
                 || inferred.c128_boundary != Some(true),
@@ -479,7 +480,10 @@ mod tests {
 
         for gpu in ["A100-PCIe-80GB", "NVIDIA A100 80GB PCIe"] {
             assert!(build(&spec, 4096, gpu, "afd", &bridge, false)
-                .err().unwrap().to_string().contains("SM80"));
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("SM80"));
         }
         for gpu in ["NVIDIA H200", "H200-SXM-141GB"] {
             let model = build(&spec, 2, gpu, "afd", &bridge, false)

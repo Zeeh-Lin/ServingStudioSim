@@ -46,7 +46,15 @@ impl<'a> Leaf<'a> {
         let mut profile_bytes = None;
         let mut profile_shape_matches = None;
         let note = match desc.kind.as_str() {
-            "kv_compress_store" => Some("Compound profile for saving state, compression and store. It cannot isolate a launch with zero slot writes."),
+            "kv_compress_store" if !active => None,
+            "kv_compress_store" => match input {
+                SlotInput::KvCompressStore(kv) if kv.save_only =>
+                    Some("skip: save partial states only. No save-only profile."),
+                SlotInput::KvCompressStore(kv) if desc.kernel_config["compress_ratio"] == 128
+                    && kv.row_positions.iter().all(|p| p % 128 != 127) =>
+                    Some("launch_zero_write: save partial states and launch compression with zero writes."),
+                _ => Some("Compound save and compression profile."),
+            },
             "mhc_terminal_head" => Some("Compound profile includes the measured MTP buffer copy."),
             "mhc_pre_rms_norm" => Some("Entry profile has no separate price for the first-layer residual broadcast."),
             _ => None,
@@ -283,8 +291,7 @@ mod tests {
     use crate::arch::deepseek_v4_afd;
     use crate::timing::{CostTree, Evaluator, PerfApiBridge};
 
-    #[test]
-    fn missing_profiles_stay_incomplete_without_analytic_fallback() {
+    fn flash_model() -> deepseek_v4_afd::DeepseekV4AfdModel {
         let spec = ModelSpec {
             model_config: concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -297,8 +304,84 @@ mod tests {
         };
         let bridge = PerfApiBridge::new_uninit_for_test();
         bridge.enable_enumerate();
-        let model = deepseek_v4_afd::build(&spec, 4096, "NVIDIA H200", "afd", &bridge, false)
-            .expect("build H200 AFD model");
+        deepseek_v4_afd::build(&spec, 4096, "NVIDIA H200", "afd", &bridge, false)
+            .expect("build H200 AFD model")
+    }
+
+    #[test]
+    fn g13_hca_skip_and_launch_zero_write() {
+        use crate::worklet::deepseek_v4_attention_local::AfdDecodeConditions;
+        let model = flash_model();
+        let manifest = model.cost_log_manifest();
+        let desc = &manifest
+            .sections
+            .iter()
+            .find(|entry| entry.section == model.attn_section(3))
+            .unwrap()
+            .manifest;
+        let mut estimates = Vec::new();
+        for graph in [false, true] {
+            let group = ArchGroupInput {
+                batch_tokens: 4,
+                decode_tokens: 1,
+                decode_kv_lens: vec![0],
+                ..Default::default()
+            };
+            let conditions = AfdDecodeConditions {
+                full_runtime_mode: graph,
+                c128_boundary: Some(false),
+                ..Default::default()
+            };
+            let case = model.prepare_case(3, group, Some(conditions)).unwrap();
+            let mut slots = vec![LeafMetrics::ZERO; desc.slots.len()];
+            let mut inputs = Vec::new();
+            let mut active = Vec::new();
+            let mut ev = Evaluator::with_activity(&mut slots, &mut inputs, &mut active);
+            let activity = model.case_eval(&case, &mut ev);
+            assert!(activity.c128_save_state);
+            assert_eq!(activity.c128_compress_launch, Some(graph));
+            assert_eq!(activity.compressed_write_rows, 0);
+            let idx = inputs
+                .iter()
+                .position(|i| matches!(i, SlotInput::KvCompressStore(_)))
+                .unwrap();
+            assert!(active[idx]);
+            let SlotInput::KvCompressStore(kv) = &inputs[idx] else {
+                unreachable!()
+            };
+            assert_eq!(kv.save_only, !graph);
+            let leaf = Leaf::new(
+                &desc.slots[idx],
+                &inputs[idx],
+                true,
+                &mut slots[idx],
+                &[0],
+                true,
+            );
+            assert!(leaf.note.unwrap().starts_with(if graph {
+                "launch_zero_write"
+            } else {
+                "skip"
+            }));
+            estimates.push(leaf.time_us.unwrap());
+            let idx = inputs
+                .iter()
+                .position(|i| matches!(i, SlotInput::BatchedGemm(_)))
+                .unwrap();
+            let (work, _) = describe_work(&desc.slots[idx], &inputs[idx], &[0]);
+            assert_eq!(json!(work)["weight_bytes"], json!(33554432.0));
+            assert_eq!(work.flops, Some(2.0 * 4.0 * 33554432.0));
+            assert_eq!(
+                work.logical_bytes,
+                Some(33554432.0 + 4.0 * 8.0 * (4096.0 + 2048.0))
+            );
+        }
+        assert!(estimates[0] < estimates[1]);
+    }
+
+    #[test]
+    fn missing_profiles_stay_incomplete_without_analytic_fallback() {
+        let model = flash_model();
         let group = ArchGroupInput {
             batch_tokens: 2,
             prefill_tokens: 0,
@@ -307,7 +390,9 @@ mod tests {
             decode_kv_lens: vec![127, 4096],
             total_kv_len: 4223,
         };
-        let case = model.prepare_case(2, group.clone(), None).expect("prepare case");
+        let case = model
+            .prepare_case(2, group.clone(), None)
+            .expect("prepare case");
         let manifest = model.cost_log_manifest();
         let desc = &manifest
             .sections

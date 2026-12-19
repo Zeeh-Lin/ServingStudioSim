@@ -39,6 +39,9 @@ pub struct KvCompressStoreKernelConfig {
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct KvCompressStoreKernelInput {
+    /// Eager HCA skipped the second launch. No compound profile applies.
+    #[serde(default)]
+    pub save_only: bool,
     pub row_positions: Vec<u32>,
     pub row_request_ids: Vec<u32>,
     pub state_block_table_width: u32,
@@ -100,6 +103,7 @@ fn canonical_input(
     let state_block_table_width =
         row_positions.iter().copied().max().unwrap_or(0) / state_block_size + 1;
     KvCompressStoreKernelInput {
+        save_only: false,
         row_positions,
         row_request_ids,
         state_block_table_width,
@@ -122,6 +126,9 @@ pub(crate) fn logical_bytes(
     };
     let (rows, active) = input.work(ratio);
     let (rows, active) = (f64::from(rows), f64::from(active));
+    if input.save_only {
+        return rows * f64::from(state_width * 20 + 16);
+    }
     active * f64::from(window * head_dim * 2 * 4)
         + active * f64::from(row_bytes)
         + rows * 28.0
@@ -134,7 +141,8 @@ pub(crate) fn matches_profile_topology(
 ) -> bool {
     let (rows, active) = input.work(config.compress_ratio);
     let canonical = canonical_input(rows, active, config.compress_ratio);
-    input.row_positions == canonical.row_positions
+    !input.save_only
+        && input.row_positions == canonical.row_positions
         && input.row_request_ids == canonical.row_request_ids
         && input.state_block_table_width == canonical.state_block_table_width
 }
@@ -191,6 +199,7 @@ impl KernelSpec for KvCompressStoreSpec {
     }
 
     fn cache_coords(config: &Self::Config, input: &Self::Input) -> Coords {
+        assert!(!input.save_only, "save-only HCA has no compound profile");
         let (num_tokens, num_active_tokens) = input.work(config.compress_ratio);
         Coords::new([f64::from(num_tokens), f64::from(num_active_tokens)])
     }
@@ -271,6 +280,7 @@ mod tests {
     fn logical_bytes_match_measured_rows() {
         // Profiled H200 rows' logged bandwidth x time, one per backend.
         let input = KvCompressStoreKernelInput {
+            save_only: false,
             row_positions: vec![3, 0, 0, 0],
             row_request_ids: vec![0, 1, 2, 3],
             state_block_table_width: 1,

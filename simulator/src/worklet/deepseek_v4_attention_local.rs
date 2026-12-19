@@ -8,6 +8,7 @@ use std::sync::Arc;
 use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
+    BatchedGemmKernel, BatchedGemmKernelConfig, BatchedGemmKernelInput,
     CompressedSparseMlaDecodeKernel, CompressedSparseMlaDecodeKernelConfig,
     CompressedSparseMlaDecodeKernelInput, CompressedSparseMlaPrefillKernel,
     CompressedSparseMlaPrefillKernelConfig, CompressedSparseMlaPrefillKernelInput,
@@ -79,6 +80,9 @@ pub struct DeepseekV4AttentionLocalWorkletConfig {
     pub mhc_backends: Vec<&'static str>,
     pub quant_backends: Vec<&'static str>,
     pub gemm_backends: Vec<&'static str>,
+    pub wo_a_backends: Vec<&'static str>,
+    /// CUDA without LoRA and with three compatible BF16 input matrices.
+    pub fuse_input_gemms: bool,
     pub fp32_gemm_backends: Vec<&'static str>,
     pub fused_q_kv_rmsnorm_backends: Vec<&'static str>,
     pub qnorm_rope_kv_insert_backends: Vec<&'static str>,
@@ -101,6 +105,7 @@ pub struct DeepseekV4AttentionLocalWorkletResolved {
     pub fused_qkv_input_quant: Fp8PerTokenGroupQuantKernelConfig,
     pub fused_qkv: SingleGemmKernelConfig,
     pub fused_q_kv_rmsnorm: QKvRmsNormKernelConfig,
+    pub fused_input_proj: Option<GemmFp32OutputKernelConfig>,
     pub outer_compressor_proj: Option<GemmFp32OutputKernelConfig>,
     pub indexer_weights_proj: Option<SingleGemmKernelConfig>,
     pub indexer_compressor_proj: Option<GemmFp32OutputKernelConfig>,
@@ -119,7 +124,7 @@ pub struct DeepseekV4AttentionLocalWorkletResolved {
     pub sparse_prefill: CompressedSparseMlaPrefillKernelConfig,
     pub sparse_decode: CompressedSparseMlaDecodeKernelConfig,
     pub inverse_rope_quant: InvRopeFp8QuantKernelConfig,
-    pub wo_a: SingleGemmKernelConfig,
+    pub wo_a: BatchedGemmKernelConfig,
     pub wo_b_input_quant: Fp8PerTokenGroupQuantKernelConfig,
     pub wo_b: SingleGemmKernelConfig,
 }
@@ -163,6 +168,7 @@ pub struct DeepseekV4AttentionLocalWorklet {
     pub fused_qkv_input_quant: Op<Fp8PerTokenGroupQuantKernel>,
     pub fused_qkv: Op<SingleGemmKernel>,
     pub fused_q_kv_rmsnorm: Op<QKvRmsNormKernel>,
+    pub fused_input_proj: Option<Op<GemmFp32OutputKernel>>,
     pub outer_compressor_proj: Option<Op<GemmFp32OutputKernel>>,
     pub indexer_weights_proj: Option<Op<SingleGemmKernel>>,
     pub indexer_compressor_proj: Option<Op<GemmFp32OutputKernel>>,
@@ -181,7 +187,7 @@ pub struct DeepseekV4AttentionLocalWorklet {
     pub sparse_prefill: Op<CompressedSparseMlaPrefillKernel>,
     pub sparse_decode: Op<CompressedSparseMlaDecodeKernel>,
     pub inverse_rope_quant: Op<InvRopeFp8QuantKernel>,
-    pub wo_a: Op<SingleGemmKernel>,
+    pub wo_a: Op<BatchedGemmKernel>,
     pub wo_b_input_quant: Op<Fp8PerTokenGroupQuantKernel>,
     pub wo_b: Op<SingleGemmKernel>,
     resolved: DeepseekV4AttentionLocalWorkletResolved,
@@ -195,6 +201,7 @@ impl DeepseekV4AttentionLocalWorklet {
             panic!("invalid DeepseekV4AttentionLocalWorkletConfig: {reason}")
         });
         let c4 = config.compress_ratio == 4;
+        let fused = c4 && config.fuse_input_gemms && config.activation_dtype == DType::Bf16;
         let compressed = config.compress_ratio != 1;
         let quant = |hidden_size: Dim| Fp8PerTokenGroupQuantKernelConfig {
             backends: config.quant_backends.clone(),
@@ -245,16 +252,27 @@ impl DeepseekV4AttentionLocalWorklet {
             fused_q_kv_rmsnorm: QKvRmsNormKernelConfig {
                 backends: config.fused_q_kv_rmsnorm_backends.clone(),
                 gpu_name: config.gpu_name.clone(),
-                q_dim: (config.q_lora_rank.clone() + config.head_dim.clone()),
+                q_dim: config.q_lora_rank.clone(),
                 kv_dim: config.head_dim.clone(),
                 rms_eps_bits: 1.0e-6_f64.to_bits(),
                 dtype: config.activation_dtype,
             },
-            outer_compressor_proj: compressed
+            fused_input_proj: fused.then(|| {
+                fp32_gemm(
+                    config.head_dim.clone() * 4
+                        + config.index_head_dim.clone() * 4
+                        + config.index_num_heads.clone(),
+                )
+            }),
+            outer_compressor_proj: (compressed && !fused)
                 .then(|| fp32_gemm(config.head_dim.clone() * if c4 { 4 } else { 2 })),
-            indexer_weights_proj: c4
-                .then(|| gemm(config.index_num_heads.clone(), config.hidden_size.clone())),
-            indexer_compressor_proj: c4.then(|| fp32_gemm(config.index_head_dim.clone() * 4)),
+            indexer_weights_proj: (c4 && !fused).then(|| SingleGemmKernelConfig {
+                backends: vec!["torch_linear_vllm"],
+                dtype: DType::Bf16,
+                ..gemm(config.index_num_heads.clone(), config.hidden_size.clone())
+            }),
+            indexer_compressor_proj: (c4 && !fused)
+                .then(|| fp32_gemm(config.index_head_dim.clone() * 4)),
             q_b_input_quant: quant(config.q_lora_rank.clone()),
             q_b: gemm(head_width.clone(), config.q_lora_rank.clone()),
             qnorm_rope_kv_insert: QnormRopeKvInsertKernelConfig {
@@ -425,7 +443,14 @@ impl DeepseekV4AttentionLocalWorklet {
                 backends: config.inverse_rope_quant_backends.clone(),
                 gpu_name: config.gpu_name.clone(),
             },
-            wo_a: gemm(config.o_lora_rank.clone(), wo_a_k),
+            wo_a: BatchedGemmKernelConfig {
+                backends: config.wo_a_backends.clone(),
+                gpu_name: config.gpu_name.clone(),
+                num_batches: config.o_groups.clone(),
+                n: config.o_lora_rank.clone(),
+                k: wo_a_k,
+                dtype: config.projection_dtype,
+            },
             wo_b_input_quant: quant(wo_b_width.clone()),
             wo_b: gemm(config.hidden_size.clone(), wo_b_width),
         }
@@ -488,6 +513,11 @@ impl DeepseekV4AttentionLocalWorklet {
                 fused_q_kv_rmsnorm,
                 QKvRmsNormKernel,
                 "main.fused_q_kv_rmsnorm"
+            ),
+            fused_input_proj: build_optional!(
+                fused_input_proj,
+                GemmFp32OutputKernel,
+                "compressor.fused_input_projection"
             ),
             outer_compressor_proj: build_optional!(
                 outer_compressor_proj,
@@ -571,7 +601,7 @@ impl DeepseekV4AttentionLocalWorklet {
                 InvRopeFp8QuantKernel,
                 "output.inverse_rope_quant"
             ),
-            wo_a: build_op!(wo_a, SingleGemmKernel, "output.wo_a_projection"),
+            wo_a: build_op!(wo_a, BatchedGemmKernel, "output.wo_a_projection"),
             wo_b_input_quant: build_op!(
                 wo_b_input_quant,
                 Fp8PerTokenGroupQuantKernel,
@@ -603,7 +633,11 @@ impl DeepseekV4AttentionLocalWorklet {
             self.fused_qkv_input_quant.compile(builder),
             self.fused_qkv.compile(builder),
         ])];
-        if let Some(projection) = &self.outer_compressor_proj {
+        if let Some(projection) = self
+            .fused_input_proj
+            .as_ref()
+            .or(self.outer_compressor_proj.as_ref())
+        {
             projection_branches.push(projection.compile(builder));
         }
         if let (Some(weights), Some(compressor)) =
@@ -615,9 +649,9 @@ impl DeepseekV4AttentionLocalWorklet {
         let stage_a =
             compose_parallel(projection_branches, self.resolved.raw_cfg.serialize_streams);
 
-        // Keep the unified manifest byte-compatible. The AFD manifest allocates
-        // this slot in eval order, before the second fan-out.
-        let afd_norm = afd.then(|| self.fused_q_kv_rmsnorm.compile(builder));
+        // Compilation allocates slots immediately. Both evaluators visit
+        // normalization before the second fan-out.
+        let norm = self.fused_q_kv_rmsnorm.compile(builder);
         let main_q_path = CostNode::Sum(vec![
             self.q_b_input_quant.compile(builder),
             self.q_b.compile(builder),
@@ -653,13 +687,8 @@ impl DeepseekV4AttentionLocalWorklet {
             });
         }
         let stage_b = compose_parallel(post_norm_branches, self.resolved.raw_cfg.serialize_streams);
-        let mut children = vec![
-            entry,
-            stage_a,
-            afd_norm.unwrap_or_else(|| self.fused_q_kv_rmsnorm.compile(builder)),
-            stage_b,
-        ];
-        if afd && self.indexer_weights_proj.is_some() {
+        let mut children = vec![entry, stage_a, norm, stage_b];
+        if afd && self.indexer_q.is_some() {
             children.extend(self.compile_index_scores(builder));
         }
         children.extend([
@@ -709,6 +738,18 @@ impl DeepseekV4AttentionLocalWorklet {
         self.eval_with_conditions(input, None, evaluator);
     }
 
+    pub(crate) fn eval_unified(
+        &self,
+        input: &DeepseekV4AttentionLocalWorkletInput,
+        conditions: AfdDecodeConditions,
+        evaluator: &mut Evaluator,
+    ) -> AfdAttentionActivity {
+        // The short-context C4 bypass is specific to AFD decode. Unified
+        // batches can also carry prefill queries that require the indexer.
+        let hca = (self.resolved.raw_cfg.compress_ratio == 128).then_some(conditions);
+        self.eval_with_conditions(input, hca, evaluator)
+    }
+
     pub fn eval_afd(
         &self,
         input: &DeepseekV4AttentionLocalWorkletInput,
@@ -739,7 +780,9 @@ impl DeepseekV4AttentionLocalWorklet {
         });
         let compress_launch = conditions.filter(|_| ratio == 128).map(|conditions| {
             !no_insert_rows
-                && (conditions.full_runtime_mode || conditions.c128_boundary != Some(false))
+                && (conditions.stream_capturing
+                    || conditions.full_runtime_mode
+                    || conditions.c128_boundary != Some(false))
         });
         let write_rows = if conditions.is_some() && ratio > 1 && compress_launch != Some(false) {
             work.compressor
@@ -762,7 +805,11 @@ impl DeepseekV4AttentionLocalWorklet {
             evaluator,
         );
         eval_or_zero(&self.fused_qkv, work.gemm.clone(), no_rows, evaluator);
-        if let Some(projection) = &self.outer_compressor_proj {
+        if let Some(projection) = self
+            .fused_input_proj
+            .as_ref()
+            .or(self.outer_compressor_proj.as_ref())
+        {
             eval_or_zero(projection, work.fp32_gemm.clone(), no_rows, evaluator);
         }
         if let Some(weights) = &self.indexer_weights_proj {
@@ -793,15 +840,18 @@ impl DeepseekV4AttentionLocalWorklet {
             no_rows,
             evaluator,
         );
-        if self.outer_compressor_proj.is_some() {
-            eval_or_zero(
-                self.compressor_store.as_ref().unwrap(),
-                work.compressor.clone(),
-                no_insert_rows,
-                evaluator,
-            );
+        if let Some(store) = &self.compressor_store {
+            let mut input = work.compressor.clone();
+            if !no_insert_rows && compress_launch == Some(false) {
+                // Only save_partial_states runs. The compound DB includes a
+                // second launch even at zero writes, so bypass it entirely.
+                input.save_only = true;
+                evaluator.record_op(|| crate::timing::LeafMetrics::MISS, || input.into());
+            } else {
+                eval_or_zero(store, input, no_insert_rows, evaluator);
+            }
         }
-        if self.indexer_weights_proj.is_some() {
+        if self.indexer_q.is_some() {
             eval_or_zero(
                 self.indexer_q_input_quant.as_ref().unwrap(),
                 work.quant.clone(),
@@ -904,7 +954,7 @@ struct NormalizedInput {
     sparse_prefill: CompressedSparseMlaPrefillKernelInput,
     sparse_decode: CompressedSparseMlaDecodeKernelInput,
     inverse_rope: InvRopeFp8QuantKernelInput,
-    wo_a: SingleGemmKernelInput,
+    wo_a: BatchedGemmKernelInput,
 }
 
 fn normalize_input(
@@ -981,6 +1031,7 @@ fn normalize_input(
             num_insert_tokens: input.num_insert_tokens,
         },
         compressor: KvCompressStoreKernelInput {
+            save_only: false,
             row_positions,
             row_request_ids,
             state_block_table_width,
@@ -1005,11 +1056,7 @@ fn normalize_input(
             extra_valid_counts,
         },
         inverse_rope: InvRopeFp8QuantKernelInput { num_tokens: rows },
-        wo_a: SingleGemmKernelInput {
-            m: rows
-                .checked_mul(config.o_groups.get())
-                .ok_or_else(|| "wo_a rows overflow u32".to_string())?,
-        },
+        wo_a: BatchedGemmKernelInput { m: rows },
     })
 }
 
@@ -1121,6 +1168,8 @@ mod tests {
             mhc_backends: vec!["vllm_tilelang"],
             quant_backends: vec!["vllm_cuda"],
             gemm_backends: vec!["torch"],
+            wo_a_backends: vec!["deepgemm_fp8_einsum_grouped_o_proj"],
+            fuse_input_gemms: true,
             fp32_gemm_backends: vec!["torch_cublas"],
             fused_q_kv_rmsnorm_backends: vec!["vllm_triton"],
             qnorm_rope_kv_insert_backends: vec!["vllm_cuda"],
@@ -1135,6 +1184,125 @@ mod tests {
             indexer_decode_logits_backends: vec!["vllm_cuda"],
             indexer_decode_topk_backends: vec!["vllm_cuda"],
         }
+    }
+
+    #[test]
+    fn g13_manifest_matches_every_evaluated_attention_slot() {
+        use crate::timing::LeafMetrics;
+        use SlotInput::*;
+        let bridge = PerfApiBridge::new_uninit_for_test();
+        bridge.enable_enumerate();
+        let input = DeepseekV4AttentionLocalWorkletInput {
+            num_tokens: 1,
+            num_insert_tokens: 1,
+            decode_kv_lens: vec![127],
+            ..Default::default()
+        };
+        let conditions = AfdDecodeConditions {
+            c128_boundary: Some(true),
+            ..Default::default()
+        };
+        for ratio in [1, 4, 128] {
+            for fused in [false, true] {
+                let mut cfg = config();
+                cfg.compress_ratio = ratio;
+                cfg.fuse_input_gemms = fused;
+                cfg.serialize_streams = false;
+                let w = DeepseekV4AttentionLocalWorklet::build(
+                    "attention".into(),
+                    DeepseekV4AttentionLocalWorklet::resolve_config(&cfg),
+                    &bridge,
+                )
+                .unwrap();
+                for afd in [false, true] {
+                    let mut builder = CostTreeBuilder::new();
+                    let root = if afd {
+                        w.compile_afd(&mut builder)
+                    } else {
+                        w.compile(&mut builder)
+                    };
+                    let manifest = builder.finish(root).manifest();
+                    let mut metrics = vec![LeafMetrics::ZERO; manifest.slots.len()];
+                    let mut inputs = Vec::new();
+                    let mut ev = Evaluator::with_inputs(&mut metrics, &mut inputs);
+                    if afd {
+                        w.eval_afd(&input, conditions, &mut ev);
+                    } else {
+                        w.eval_unified(&input, conditions, &mut ev);
+                    }
+                    assert_eq!(manifest.slots.len(), inputs.len());
+                    for (idx, (slot, value)) in manifest.slots.iter().zip(inputs).enumerate() {
+                        let matches = matches!(
+                            (slot.kind.as_str(), value),
+                            ("mhc_pre_rms_norm", MhcRmsNorm(_))
+                                | ("fp8_per_token_group_quant", Fp8PerTokenGroupQuant(_))
+                                | ("single_gemm", Gemm(_))
+                                | ("batched_gemm", BatchedGemm(_))
+                                | ("gemm_fp32_output", GemmFp32Output(_))
+                                | ("q_kv_rms_norm", QKvRmsNorm(_))
+                                | ("qnorm_rope_kv_insert", QnormRopeKvInsert(_))
+                                | ("kv_compress_store", KvCompressStore(_))
+                                | (
+                                    "dsa_indexer_q_rope_quant_weight_fold",
+                                    DsaIndexerQRopeQuantWeightFold(_)
+                                )
+                                | (
+                                    "dsa_compressed_mqa_logits_prefill"
+                                        | "dsa_compressed_topk_prefill",
+                                    DsaCompressedPrefill(_)
+                                )
+                                | ("dsa_paged_mqa_logits_decode", DsaPagedMqaLogitsDecode(_))
+                                | ("dsa_persistent_topk_decode", DsaPersistentTopkDecode(_))
+                                | (
+                                    "compressed_sparse_mla_prefill",
+                                    CompressedSparseMlaPrefill(_)
+                                )
+                                | ("compressed_sparse_mla_decode", CompressedSparseMlaDecode(_))
+                                | ("inv_rope_fp8_quant", InvRopeFp8Quant(_))
+                        );
+                        assert!(
+                            matches,
+                            "afd={afd} ratio={ratio} fused={fused} slot {idx}: {}",
+                            slot.kind
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn g13_flash_operator_parameters() {
+        let mut cfg = config();
+        let fused = DeepseekV4AttentionLocalWorklet::resolve_config(&cfg);
+        let rms = fused.fused_q_kv_rmsnorm;
+        assert_eq!((rms.q_dim.get(), rms.kv_dim.get()), (1024, 512));
+        let wo = fused.wo_a;
+        assert_eq!(
+            (wo.num_batches.get(), wo.n.get(), wo.k.get()),
+            (8, 1024, 4096)
+        );
+        assert_eq!(wo.dtype, DType::Fp8E4m3);
+        let proj = fused.fused_input_proj.unwrap();
+        assert_eq!(
+            (proj.n.get(), proj.k.get(), proj.input_dtype),
+            (2624, 4096, DType::Bf16)
+        );
+        assert!(
+            fused.outer_compressor_proj.is_none()
+                && fused.indexer_compressor_proj.is_none()
+                && fused.indexer_weights_proj.is_none()
+        );
+        cfg.fuse_input_gemms = false;
+        let split = DeepseekV4AttentionLocalWorklet::resolve_config(&cfg);
+        assert!(split.fused_input_proj.is_none());
+        assert_eq!(split.outer_compressor_proj.unwrap().n.get(), 2048);
+        assert_eq!(split.indexer_compressor_proj.unwrap().n.get(), 512);
+        let weights = split.indexer_weights_proj.unwrap();
+        assert_eq!(
+            (weights.n.get(), weights.k.get(), weights.dtype),
+            (64, 4096, DType::Bf16)
+        );
     }
 
     #[test]

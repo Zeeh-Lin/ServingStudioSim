@@ -45,7 +45,7 @@ class BatchedGemmArgs(KernelArgs):
     dtype: DType = arg(
         doc=(
             "Element type of both inputs: bf16 for the MLA backends, with bf16 "
-            "output; mxfp8_e4m3 for the grouped output projection, with bf16 output."
+            "output; fp8_e4m3 or mxfp8_e4m3 for the grouped output projection, with bf16 output."
         )
     )
 
@@ -282,6 +282,38 @@ register(
                 "per 32) for the next linear. One sm100_fp8_fp4_gemm_1d1d launch."
             ),
             url="https://github.com/deepseek-ai/DeepGEMM",
+        ),
+    )
+)
+
+
+def profile_grouped_fp8_wo_a(num_batches: int, m: int, n: int, k: int, dtype: DType | str):
+    """Keep an absent SM90 measurement distinct from a Blackwell MXFP8 row."""
+    from profiling.runners.exceptions import ProfilerNotImplemented
+
+    raise ProfilerNotImplemented(
+        f"No SM90 FP8 grouped wo_a runner for {num_batches=} {m=} {n=} {k=} {dtype=}. "
+        "The MXFP8 runner uses a different scale layout and cannot measure this operator."
+    )
+
+
+# The facade resolves the backend before even a read-only DB lookup.
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="deepgemm_fp8_einsum_grouped_o_proj",
+        supports=BackendSupport(
+            compute=frozenset({DType.FP8_E4M3}),
+            sm_targets=frozenset({"sm_90a"}),
+        ),
+        runner_ref=RunnerRef(module_name=__name__, function_name="profile_grouped_fp8_wo_a"),
+        table_name=KIND,
+        args_schema=BatchedGemmArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="vllm_env",
+        doc=BackendDoc(
+            summary="SM90 FP8 grouped wo_a einsum with FP32 block scales and BF16 output. Lookup only."
         ),
     )
 )

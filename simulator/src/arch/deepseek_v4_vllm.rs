@@ -28,6 +28,7 @@ use crate::timing::{
     BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, DType, Dim, Evaluator,
     FlatCostNode, LeafMetrics, PerfApiBridge, Probe, SlotInput,
 };
+use crate::worklet::deepseek_v4_attention_local::{AfdAttentionActivity, AfdDecodeConditions};
 use crate::worklet::{
     DeepseekV4AttentionEntry, DeepseekV4AttentionLocalWorklet,
     DeepseekV4AttentionLocalWorkletConfig, DeepseekV4AttentionLocalWorkletInput,
@@ -333,7 +334,9 @@ pub fn build_configs(
     routing: &RoutingDistribution,
 ) -> std::result::Result<DeepseekV4VllmConfigs, BuildError> {
     if crate::common::gpu::compute_capability(&parallel.gpu_name) == Some((8, 0)) {
-        return Err(fit_failed("SM80 lacks the FP8 and NVLink backend required by V4"));
+        return Err(fit_failed(
+            "SM80 lacks the FP8 and NVLink backend required by V4",
+        ));
     }
     // Every layer runs the PyNCCL EP all-gather/reduce-scatter pair, which
     // needs two or more ranks (PyNcclCommunicator disables itself at one).
@@ -517,6 +520,9 @@ pub(super) fn attention_config(
         mhc_backends: MHC_BACKENDS.to_vec(),
         quant_backends: QUANT_BACKENDS.to_vec(),
         gemm_backends: GEMM_BACKENDS.to_vec(),
+        // H200 uses FP8 einsum, distinct from Blackwell MXFP8 profiles.
+        wo_a_backends: vec!["deepgemm_fp8_einsum_grouped_o_proj"],
+        fuse_input_gemms: true,
         fp32_gemm_backends: FP32_GEMM_BACKENDS.to_vec(),
         fused_q_kv_rmsnorm_backends: vec!["vllm_triton"],
         qnorm_rope_kv_insert_backends: vec!["vllm_cuda"],
@@ -725,8 +731,15 @@ impl DeepseekV4LayerBody {
         }
     }
 
-    fn eval(&self, input: &NormalizedInput, evaluator: &mut Evaluator) {
-        self.attention.eval(&input.attention, evaluator);
+    fn eval(
+        &self,
+        input: &NormalizedInput,
+        conditions: AfdDecodeConditions,
+        evaluator: &mut Evaluator,
+    ) -> AfdAttentionActivity {
+        let activity = self
+            .attention
+            .eval_unified(&input.attention, conditions, evaluator);
         self.router.eval(
             &DeepseekV4MoeRouterLocalWorkletInput {
                 num_local_tokens: input.local_tokens,
@@ -769,7 +782,16 @@ impl DeepseekV4LayerBody {
             input.local_tokens == 0,
             evaluator,
         );
+        activity
     }
+}
+
+/// Execution of the attention operator, independent of DP padding.
+#[derive(Clone, Copy, Debug)]
+pub enum AttentionMode {
+    Eager,
+    Capture,
+    FullReplay,
 }
 
 pub struct DeepseekV4VllmModel {
@@ -854,11 +876,20 @@ impl DeepseekV4VllmModel {
         builder.finish(root)
     }
 
-    fn eval_into(&self, batch: &UnifiedArchInput, evaluator: &mut Evaluator) {
+    /// UnifiedArchInput carries no CUDA graph metadata. The ordinary V4
+    /// worker models eager attention. Callers simulating a graph supply its
+    /// mode explicitly, including when the capture size equals the live rows.
+    pub fn eval_into(
+        &self,
+        batch: &UnifiedArchInput,
+        mode: AttentionMode,
+        evaluator: &mut Evaluator,
+    ) {
         let input = normalize_input(batch, self.ep_size)
             .unwrap_or_else(|reason| panic!("invalid DeepSeek V4 input: {reason}"));
+        let conditions = input.attention_conditions(mode);
         for layer in &self.layers {
-            layer.eval(&input, evaluator);
+            layer.eval(&input, conditions, evaluator);
         }
         eval_or_zero(
             &self.terminal_mhc_head,
@@ -896,7 +927,7 @@ impl IterwiseUnifiedModel for DeepseekV4VllmModel {
         slots.clear();
         slots.resize(self.n_slots, LeafMetrics::ZERO);
         let mut evaluator = Evaluator::new(slots);
-        self.eval_into(batch, &mut evaluator);
+        self.eval_into(batch, AttentionMode::Eager, &mut evaluator);
         debug_assert_eq!(evaluator.filled(), self.n_slots);
         CostTree::aggregate(&self.cost_flat, slots, scratch)
     }
@@ -910,7 +941,7 @@ impl IterwiseUnifiedModel for DeepseekV4VllmModel {
         slots.clear();
         slots.resize(self.n_slots, LeafMetrics::ZERO);
         let mut evaluator = Evaluator::with_inputs(slots, inputs);
-        self.eval_into(batch, &mut evaluator);
+        self.eval_into(batch, AttentionMode::Eager, &mut evaluator);
         debug_assert_eq!(evaluator.filled(), self.n_slots);
         CostTree::aggregate(&self.cost_flat, slots, scratch)
     }
@@ -939,6 +970,27 @@ struct NormalizedInput {
     logits_tokens: u32,
 }
 
+impl NormalizedInput {
+    fn attention_conditions(&self, mode: AttentionMode) -> AfdDecodeConditions {
+        // Normalization verifies the complete active row topology. A prefill
+        // may cross a boundary before its last query.
+        let input = &self.attention;
+        let boundary = input
+            .decode_kv_lens
+            .iter()
+            .any(|history| history % 128 == 127)
+            || input
+                .prefill_query_context_pairs
+                .iter()
+                .any(|&(queries, end)| (end - queries) / 128 != end / 128);
+        AfdDecodeConditions {
+            stream_capturing: matches!(mode, AttentionMode::Capture),
+            full_runtime_mode: matches!(mode, AttentionMode::FullReplay),
+            c128_boundary: (input.num_insert_tokens > 0).then_some(boundary),
+        }
+    }
+}
+
 fn normalize_input(
     input: &UnifiedArchInput,
     ep_size: u16,
@@ -960,7 +1012,7 @@ fn normalize_input(
         if append_sum != group.prefill_tokens
             || group.decode_tokens != group.decode_kv_lens.len() as u32
             || group.batch_tokens
-                != group
+                < group
                     .prefill_tokens
                     .checked_add(group.decode_tokens)
                     .ok_or("batch token sum overflow")?
@@ -1002,7 +1054,7 @@ fn normalize_input(
     Ok(NormalizedInput {
         attention: DeepseekV4AttentionLocalWorkletInput {
             num_tokens: group.batch_tokens,
-            num_insert_tokens: group.batch_tokens,
+            num_insert_tokens: group.decode_tokens + group.prefill_tokens,
             prefill_query_context_pairs,
             decode_kv_lens: group.decode_kv_lens.clone(),
         },
@@ -1029,6 +1081,154 @@ where
 mod tests {
     use super::*;
     use crate::arch::contract::ArchGroupInput;
+
+    #[test]
+    fn g13_unified_and_afd_hca_launch_decisions() {
+        use crate::arch::{contract::AttnLayerwiseModel, deepseek_v4_afd};
+        let bridge = PerfApiBridge::new_uninit_for_test();
+        bridge.enable_enumerate();
+        let gpu = "NVIDIA H200";
+        let configs = build_configs(
+            &model_cfg(),
+            &parallel(2, gpu),
+            &RoutingDistribution::uniform(NUM_EXPERTS),
+        )
+        .unwrap();
+        let unified = build("unified".into(), resolve_configs(&configs), &bridge).unwrap();
+        let afd = deepseek_v4_afd::build(&flash_spec(), 8192, gpu, "afd", &bridge, false).unwrap();
+        let group = ArchGroupInput {
+            batch_tokens: 1,
+            decode_tokens: 1,
+            decode_kv_lens: vec![0],
+            ..Default::default()
+        };
+        let batch = UnifiedArchInput {
+            groups: vec![group.clone(), ArchGroupInput::default()],
+            tokens_per_source_rank: vec![1, 0],
+            back_pass: None,
+        };
+        let input = normalize_input(&batch, 2).unwrap();
+        let layer = &unified.layers[3];
+        let mut builder = CostTreeBuilder::new();
+        let root = layer.compile(&mut builder);
+        let unified_slots = builder.finish(root).n_slots();
+        let afd_slots = afd
+            .cost_log_manifest()
+            .sections
+            .iter()
+            .find(|s| s.section == afd.attn_section(3))
+            .unwrap()
+            .manifest
+            .slots
+            .len();
+
+        for mode in [
+            AttentionMode::Eager,
+            AttentionMode::Capture,
+            AttentionMode::FullReplay,
+        ] {
+            let launch = !matches!(mode, AttentionMode::Eager);
+            let conditions = input.attention_conditions(mode);
+            assert_eq!(conditions.c128_boundary, Some(false));
+            // Let AFD infer eager conditions independently from the histories.
+            let case = afd
+                .prepare_case(3, group.clone(), launch.then_some(conditions))
+                .unwrap();
+            for is_afd in [false, true] {
+                let mut slots =
+                    vec![LeafMetrics::ZERO; if is_afd { afd_slots } else { unified_slots }];
+                let mut inputs = Vec::new();
+                let mut active = Vec::new();
+                let mut ev = Evaluator::with_activity(&mut slots, &mut inputs, &mut active);
+                let activity = if is_afd {
+                    afd.case_eval(&case, &mut ev)
+                } else {
+                    layer.eval(&input, conditions, &mut ev)
+                };
+                assert!(activity.c128_save_state);
+                assert_eq!(activity.compressed_write_rows, 0);
+                assert_eq!(activity.c128_compress_launch, Some(launch));
+                let (idx, kv) = inputs
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, value)| match value {
+                        SlotInput::KvCompressStore(kv) => Some((i, kv)),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert!(active[idx]);
+                assert_eq!(kv.row_positions, [0]);
+                assert_eq!(kv.save_only, !launch);
+                if !launch {
+                    assert_eq!(slots[idx].coverage, LeafMetrics::MISS.coverage);
+                    assert_eq!(slots[idx].backend_index, LeafMetrics::NO_BACKEND);
+                    assert_eq!(slots[idx].m.time_ms, LeafMetrics::MISS.m.time_ms);
+                }
+            }
+        }
+
+        // Exercise the ordinary worker entry point too, including the repeated layer.
+        let mut inputs = Vec::new();
+        unified.eval_iter_with_inputs(&batch, &mut Vec::new(), &mut Vec::new(), &mut inputs);
+        assert_eq!(
+            inputs
+                .iter()
+                .filter(|value| matches!(value, SlotInput::KvCompressStore(kv) if kv.save_only))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn g13_unified_boundary_uses_active_rows_only() {
+        for (rows, histories, chunks, expected) in [
+            (0, vec![], vec![], None),
+            (128, vec![], vec![], None),
+            (128, vec![126], vec![], Some(false)),
+            (128, vec![127], vec![], Some(true)),
+            (128, vec![0], vec![(124, 3)], Some(false)),
+            (128, vec![0], vec![(126, 3)], Some(true)),
+        ] {
+            let group = ArchGroupInput {
+                batch_tokens: rows,
+                prefill_tokens: chunks.iter().map(|&(_, n)| n).sum(),
+                prefill_chunk_pairs: chunks,
+                decode_tokens: histories.len() as u32,
+                decode_kv_lens: histories,
+                ..Default::default()
+            };
+            let batch = UnifiedArchInput {
+                groups: vec![group],
+                tokens_per_source_rank: vec![rows],
+                back_pass: None,
+            };
+            let input = normalize_input(&batch, 1).unwrap();
+            assert_eq!(
+                input
+                    .attention_conditions(AttentionMode::Eager)
+                    .c128_boundary,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn g13_padded_projection_excludes_padding_from_inserts() {
+        let input = UnifiedArchInput {
+            groups: vec![ArchGroupInput {
+                batch_tokens: 8,
+                decode_tokens: 2,
+                decode_kv_lens: vec![31, 63],
+                prefill_tokens: 3,
+                prefill_chunk_pairs: vec![(0, 3)],
+                ..Default::default()
+            }],
+            tokens_per_source_rank: vec![8],
+            back_pass: None,
+        };
+        let attention = normalize_input(&input, 1).unwrap().attention;
+        assert_eq!((attention.num_tokens, attention.num_insert_tokens), (8, 5));
+    }
 
     #[test]
     fn ragged_dp_input_preserves_collective_topology_and_lowers_only_the_busiest_attention_rank() {
@@ -1083,18 +1283,22 @@ mod tests {
         assert_eq!(critical_contiguous_shard(&ppm, 8), ppm[128..160]);
     }
 
-    fn model_cfg() -> DeepseekV4ModelCfg {
+    fn flash_spec() -> ModelSpec {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/model/config/deepseek_v4_flash_0731.json"
         );
-        let spec = ModelSpec {
+        ModelSpec {
             model_config: path.to_string(),
             num_layers: None,
             sim_num_layers: None,
             fp8: true,
-        };
-        DeepseekV4ModelCfg::from_json(Path::new(path), &spec).unwrap()
+        }
+    }
+
+    fn model_cfg() -> DeepseekV4ModelCfg {
+        let spec = flash_spec();
+        DeepseekV4ModelCfg::from_json(Path::new(&spec.model_config), &spec).unwrap()
     }
 
     fn parallel(ep_size: u16, gpu_name: &str) -> DeepseekV4VllmParallel {
