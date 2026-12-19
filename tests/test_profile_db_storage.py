@@ -203,14 +203,14 @@ def test_args_hash_refuses_a_value_sqlite_would_reformat() -> None:
         storage.args_hash({"a": 0.5}, {"a": "TEXT"})
 
 
-def _measure(db: Path, m: int) -> None:
+def _measure(db: Path, m: int, gpu: str = GPU) -> None:
     table = Table(_spec("single_gemm"), db)
     table.insert(
         [
             ProfileRow(
                 args=table.profiler_spec.args_schema(m=m, n=6144, k=4096, dtype=DType.BF16),
                 metrics=ComputeMetrics(time_ms=0.01 * m, tflops=1.0, memory_bandwidth_gbps=1.0),
-                gpu_name=GPU,
+                gpu_name=gpu,
                 backend="torch",
                 profiler_git_hash="abc",
                 profiler_run_at="2026-09-26T00:00:00+00:00",
@@ -436,3 +436,18 @@ def test_dbs_with_and_without_an_optional_column_merge(tmp_path: Path, wide_side
         [_kv_append_args(), _kv_append_args(head_dim_v=96)], backend="vllm_cuda", gpu_name=GPU
     )
     assert (old.time_ms, asym.time_ms) == (0.0042, 0.006)
+
+
+def test_a100_read_aliases_and_missing_profiles(tmp_path: Path) -> None:
+    db = tmp_path / "aliases.db"
+    _measure(db, 1)
+    _measure(db, 2, "NVIDIA A100 80GB PCIe")
+    table = Table(_spec("single_gemm"), db)
+    args = [table.profiler_spec.args_schema(m=m, n=6144, k=4096, dtype=DType.BF16)
+            for m in (2, 1, 3)]
+    for name in (" A100-PCIE-80GB ", "NVIDIA A100-PCIE-80GB"):
+        assert table.exists(args, backend="torch", gpu_name=name) == [True, False, False]
+        assert table.query(args, backend="torch", gpu_name=name)[0].time_ms == 0.02
+        rows = table.rows_for(args, backend="torch", gpu_name=name)
+        assert rows[0]["gpu_name"] == "NVIDIA A100 80GB PCIe"
+        assert rows[1:] == [None, None]

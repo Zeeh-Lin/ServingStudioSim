@@ -3486,8 +3486,8 @@ pub fn build_attn_model(
             model,
             attn_tp_size,
         } => Box::new(qwen3_attn(model, *attn_tp_size, gpu, name, bridge)?),
-        AttnArchSel::DeepseekV4AfdAttn { model } => Box::new(super::deepseek_v4_afd::build(
-            model, gpu, name, bridge, false,
+        AttnArchSel::DeepseekV4AfdAttn { model, max_num_batched_tokens } => Box::new(super::deepseek_v4_afd::build(
+            model, *max_num_batched_tokens, gpu, name, bridge, false,
         )?),
     })
 }

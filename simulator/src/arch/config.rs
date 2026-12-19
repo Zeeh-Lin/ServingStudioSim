@@ -2650,14 +2650,22 @@ pub enum AttnArchSel {
     DeepseekV4AfdAttn {
         #[serde(flatten)]
         model: ModelSpec,
+        /// Deployment batch capacity, independent of checkpoint context.
+        #[serde(default = "default_afd_batch_capacity")]
+        #[param(default = 4096, cache_key)]
+        max_num_batched_tokens: u32,
     },
+}
+
+fn default_afd_batch_capacity() -> u32 {
+    4096
 }
 
 impl AttnArchSel {
     /// The model identity/dims this arch operates on (every variant carries it).
     pub fn model(&self) -> &ModelSpec {
         match self {
-            Self::Qwen3AttnTp { model, .. } | Self::DeepseekV4AfdAttn { model } => model,
+            Self::Qwen3AttnTp { model, .. } | Self::DeepseekV4AfdAttn { model, .. } => model,
         }
     }
 

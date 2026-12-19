@@ -332,6 +332,9 @@ pub fn build_configs(
     parallel: &DeepseekV4VllmParallel,
     routing: &RoutingDistribution,
 ) -> std::result::Result<DeepseekV4VllmConfigs, BuildError> {
+    if crate::common::gpu::compute_capability(&parallel.gpu_name) == Some((8, 0)) {
+        return Err(fit_failed("SM80 lacks the FP8 and NVLink backend required by V4"));
+    }
     // Every layer runs the PyNCCL EP all-gather/reduce-scatter pair, which
     // needs two or more ranks (PyNcclCommunicator disables itself at one).
     if parallel.ep_size < 2 || !NUM_EXPERTS.is_multiple_of(u32::from(parallel.ep_size)) {
@@ -1108,6 +1111,7 @@ mod tests {
     fn any_ep_group_that_shards_the_experts_on_one_nvlink_domain_builds() {
         let model = model_cfg();
         let routing = RoutingDistribution::uniform(NUM_EXPERTS);
+        assert!(build_configs(&model, &parallel(4, "A100-PCIe-80GB"), &routing).is_err());
         for (ep_size, gpu_name) in [(2, "NVIDIA H200"), (4, "NVIDIA H100"), (8, "NVIDIA B200")] {
             let configs = build_configs(&model, &parallel(ep_size, gpu_name), &routing).unwrap();
             let layer = &configs.layers[0];

@@ -75,12 +75,12 @@ fn build_cases(
     bridge: &PerfApiBridge,
     original_worklet: bool,
 ) -> Result<(DeepseekV4AfdModel, Vec<DecodeCase>)> {
-    let PredictArchSel::Attn(sel @ AttnArchSel::DeepseekV4AfdAttn { model }) = &cfg.arch else {
+    let PredictArchSel::Attn(sel @ AttnArchSel::DeepseekV4AfdAttn { model, max_num_batched_tokens }) = &cfg.arch else {
         anyhow::bail!("structure cases require the deepseek_v4_afd_attn selector");
     };
     let _scope = bridge.with_backend_overrides("attn", cfg.backends.get("attn"));
     let max_context = sel.max_model_len()?;
-    let model = deepseek_v4_afd::build(model, &cfg.gpu, AFD_MODEL_NAME, bridge, original_worklet)?;
+    let model = deepseek_v4_afd::build(model, *max_num_batched_tokens, &cfg.gpu, AFD_MODEL_NAME, bridge, original_worklet)?;
     let cases: Vec<Case> = load_cases(&cfg.cases_file, config_path)?;
     let cases = cases
         .into_iter()

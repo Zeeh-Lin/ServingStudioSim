@@ -284,7 +284,7 @@ mod tests {
     use crate::timing::{CostTree, Evaluator, PerfApiBridge};
 
     #[test]
-    fn missing_a100_profiles_stay_incomplete_without_h200_analytic_fallback() {
+    fn missing_profiles_stay_incomplete_without_analytic_fallback() {
         let spec = ModelSpec {
             model_config: concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -297,8 +297,8 @@ mod tests {
         };
         let bridge = PerfApiBridge::new_uninit_for_test();
         bridge.enable_enumerate();
-        let model = deepseek_v4_afd::build(&spec, "NVIDIA A100 80GB PCIe", "afd", &bridge, false)
-            .expect("build A100 AFD model");
+        let model = deepseek_v4_afd::build(&spec, 4096, "NVIDIA H200", "afd", &bridge, false)
+            .expect("build H200 AFD model");
         let group = ArchGroupInput {
             batch_tokens: 2,
             prefill_tokens: 0,

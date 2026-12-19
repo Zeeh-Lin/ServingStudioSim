@@ -18,11 +18,21 @@ from pathlib import Path
 from typing import Any, get_origin
 
 from profiling.db import storage
+from profiling.gpu_catalog import load_gpu_catalog, resolve_gpu_spec
 from profiling.db.args import KernelArgs, canonical_args, field_types, optional_fields
 from profiling.db.kind import KernelKind
 from profiling.db.migrate import SCHEMA_HASH, migrate_connection, require_current
 from profiling.db.registry import KernelProfilerSpec, MetricFamily
 from profiling.runners.metrics import CommMetrics, ComputeMetrics, Metrics
+
+def _device_keys(name: str) -> list[str]:
+    """Read legacy alias rows while preserving their recorded spelling."""
+    resolved = resolve_gpu_spec(name)
+    if resolved is None:
+        return [name]
+    entry = next(g for g in load_gpu_catalog() if g["name"] == resolved.canonical_name)
+    return list(dict.fromkeys([name, resolved.canonical_name, *entry.get("aliases", [])]))
+
 
 STANDARD_COLUMNS = [
     "gpu_name",
@@ -238,7 +248,10 @@ class Table:
                     out.append(None)
                     continue
                 where, values = lookup
-                row = conn.execute(f"{select} WHERE {where} LIMIT 1", values).fetchone()
+                rows = conn.execute(f"{select} WHERE {where} LIMIT 2", values).fetchall()
+                if len(rows) > 1:
+                    raise ValueError(f"Ambiguous device aliases for {gpu_name}")
+                row = rows[0] if rows else None
                 out.append(dict(row) if row is not None else None)
             return out
 
@@ -425,10 +438,11 @@ class Table:
         ``VALUES`` value exactly as it converts a bound ``column = ?``.
         """
         stored = self._stored_args_columns(conn)
+        devices = _device_keys(gpu_name)
         columns = ["_i", "_hash", *stored]
         match = " AND ".join(
             [
-                "t.gpu_name = ?",
+                f"t.gpu_name IN ({', '.join('?' * len(devices))})",
                 "t.backend = ?",
                 "t.args_hash = c._hash",
                 # `IS` so an unset optional arg (NULL) matches NULL.
@@ -445,7 +459,7 @@ class Table:
             for index, key in enumerate(self.db_key(args) for args in args_list)
             if self._storable(key, stored)
         ]
-        chunk = max(1, (_SQL_VARIABLES - 2) // len(columns))
+        chunk = max(1, (_SQL_VARIABLES - len(devices) - 1) // len(columns))
         for start in range(0, len(keyed), chunk):
             part = keyed[start : start + chunk]
             values = ", ".join([f"({', '.join('?' * len(columns))})"] * len(part))
@@ -458,7 +472,9 @@ class Table:
                 f"SELECT {', '.join(['c._i AS _i', *([select] if select else [])])} "
                 f"FROM c CROSS JOIN {self.name} t WHERE {match}"
             )
-            for row in conn.execute(sql, [*bound, gpu_name, backend]):
+            for row in conn.execute(sql, [*bound, *devices, backend]):
+                if found[row["_i"]] is not None:
+                    raise ValueError(f"Ambiguous device aliases for {gpu_name}")
                 found[row["_i"]] = row
         return found
 
@@ -480,8 +496,9 @@ class Table:
                 ),
             ]
         )
-        where = f"gpu_name = ? AND backend = ? AND {match}"
-        return where, [gpu_name, backend, self.args_hash(key), *self._stored_values(key, stored)]
+        devices = _device_keys(gpu_name)
+        where = f"gpu_name IN ({', '.join('?' * len(devices))}) AND backend = ? AND {match}"
+        return where, [*devices, backend, self.args_hash(key), *self._stored_values(key, stored)]
 
     def _stored_args_columns(self, conn: sqlite3.Connection) -> list[str]:
         """The args columns this table holds: every required one, and each
